@@ -757,7 +757,8 @@ def india_jobs_topic(jobs: list[dict[str, Any]]) -> str:
 VIRAL_PATTERNS: dict[str, dict[str, str]] = {
     "A": {"name": "BREAKING DOOR-OPEN", "reel": "'CANADA (PR) is BACK!' - OINP Workforce Priority Stream (248K views)",
           "how": """25-40 s, 400-650 characters, very short lines, high energy.
-1. HOOK: "BIG BREAKING - Canada <PR / work permit / X> door open!" (or "<X> is BACK!").
+1. HOOK: "BIG BREAKING - Canada <PR / work permit / X> door open!" (or "<X> is BACK!"; for a rule that gets
+   harder: "BIG BREAKING - <X> change!"). The CTA must fit the topic (no "eligibility check" for a fee change).
 2. WHAT CHANGED: one line - who (province / IRCC / program) did what, on which DATE (old closed -> new open).
 3. THE LOW BAR: the single most surprising eligibility fact in plain words ("3 months experience unna vallu kuda...",
    "employer support unte chalu"). Only if the facts say it.
@@ -1165,7 +1166,10 @@ def main() -> None:
         slots.append(("Jobs from India", None, []))
 
     # 3) + 4) the day's two biggest immigration / overseas-Indians stories, each in a different news pattern
-    for n, st in enumerate(stories[:2]):
+    # 2nd story only if it is a strong Canada story; otherwise the evergreen explainers fill the slot
+    news_pick = stories[:1] + [st for st in stories[1:2] if float(st.get('score', 0)) >= 6.5
+                               and st.get('category') in ('immigration', 'jobs', 'relations')]
+    for n, st in enumerate(news_pick):
         p = pick_pattern("news", used, salt=2 + n)
         topic = f"STORY ({st.get('pattern', 'none')}): {st['headline']}. {st.get('what_happened', '')}"
         s = write_script("Immigration / overseas news", topic, ctx(st), pattern=p)
