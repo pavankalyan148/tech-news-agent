@@ -79,16 +79,18 @@ jobs:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
-          WAIT_MINUTES: ${{ github.event.inputs.wait_minutes || vars.WAIT_MINUTES || '75' }}
           # Optional tuning (Settings -> Secrets and variables -> Actions -> Variables)
-          IG_MIN_LIKES: ${{ vars.IG_MIN_LIKES }}
-          IG_MIN_GAIN: ${{ vars.IG_MIN_GAIN }}
-          IG_FAST_LIKES_PER_HOUR: ${{ vars.IG_FAST_LIKES_PER_HOUR }}
+          IG_LIKES_MIN: ${{ vars.IG_LIKES_MIN }}
+          IG_SCRIPT_LIKES: ${{ vars.IG_SCRIPT_LIKES }}
+          IG_RECENT_COMMENTS_MIN: ${{ vars.IG_RECENT_COMMENTS_MIN }}
+          IG_COMMENT_HOURS: ${{ vars.IG_COMMENT_HOURS }}
+          APIFY_MAX_RESULTS_PER_DAY: ${{ vars.APIFY_MAX_RESULTS_PER_DAY }}
           IG_EXTRA_HANDLES: ${{ vars.IG_EXTRA_HANDLES }}
           YT_MIN_VIEWS: ${{ vars.YT_MIN_VIEWS }}
           YT_MAX_SUBS: ${{ vars.YT_MAX_SUBS }}
           YT_MIN_OUTLIER: ${{ vars.YT_MIN_OUTLIER }}
           YT_MIN_RECENT_COMMENTS: ${{ vars.YT_MIN_RECENT_COMMENTS }}
           NEWS_MIN_SOURCES: ${{ vars.NEWS_MIN_SOURCES }}
+          MAJOR_MIN_SOURCES: ${{ vars.MAJOR_MIN_SOURCES }}
           GEMINI_MODELS: ${{ vars.GEMINI_MODELS }}
         run: python agent.py
