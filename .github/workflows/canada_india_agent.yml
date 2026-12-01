@@ -1,4 +1,4 @@
-name: Canada-India Daily Agent (2 scripts by ~6 PM IST)
+name: Canada-India Daily Agent (5 scripts by ~6 PM IST)
 run-name: ${{ (github.event_name == 'schedule' || inputs.daily == 'true') && 'Daily run' || 'Manual test' }}
 
 # GitHub's schedule can be late, so it fires at 17:30 IST with two backups.

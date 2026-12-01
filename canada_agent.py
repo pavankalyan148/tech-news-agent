@@ -11,11 +11,14 @@ Every day it collects the last 24 h of:
      and postings open to people already in Canada on a PGWP, PR or work permit. IT + non-IT,
      freshers first. Each posting page is checked for "who can apply" and LMIA status.
 
-Then it writes 2 scripts (Telugu in English letters):
-  Script 1 = the biggest immigration / Canada-India / overseas-Indians story of the day.
-  Script 2 = the best jobs update (or the 2nd biggest story if no real jobs were found).
+Then it writes 5 scripts (Telugu in English letters), each in a DIFFERENT format copied from one of
+kranthi.in.canada's most-viewed educational reels (VIRAL_PATTERNS A-H, rotated daily):
+  Script 1 = one new company hiring IT roles in Canada (+ India)      - Pattern D
+  Script 2 = Job Bank jobs Indians can apply for from India            - E / C / G
+  Script 3-4 = the day's two biggest immigration / overseas stories    - A / H / B / F / G
+  Script 5 = an evergreen explainer from an official page (Super Visa, PGWP, PR pilots, scams...)
 
-OUTPUT: Google Doc (newest day on top: 2 scripts, then every story + job with links) and
+OUTPUT: Google Doc (today's 5 scripts, then every story + job with links) and
 a Gmail summary. Uses the same secrets as the tech-news agent, plus CANADA_DOC_ID.
 """
 
@@ -702,7 +705,7 @@ def company_topic(c: dict[str, Any]) -> str:
             f"ROLES:\n{roles}" + (f"\nINDIA ROLES (official):\n{ind}" if ind else ""))
 
 
-def india_jobs_pick(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def india_jobs_pick(jobs: list[dict[str, Any]], n: int = 3) -> list[dict[str, Any]]:
     """3 Job Bank jobs open to applicants without a Canadian work permit: different roles, fresher-friendly first,
     then higher pay."""
     def hourly(j):
@@ -721,7 +724,7 @@ def india_jobs_pick(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         roles.add(key)
         out.append(j)
-        if len(out) == 3:
+        if len(out) == n:
             break
     return out
 
@@ -749,27 +752,119 @@ def india_jobs_topic(jobs: list[dict[str, Any]]) -> str:
 # =============================================================================
 # 5. SCRIPTS
 # =============================================================================
-STYLE = """STYLE = the kranthi.in.canada reel format (learned from her last 20 reels, 2026-11-27).
-Language: Telugu in English letters mixed with simple English (Tenglish), talking to the viewer
-("meeru", "chustunara?"), friendly and fast. Job/official words stay in English.
-STRUCTURE (spoken script, 35-60 s, 600-1,000 characters, short punchy lines):
-1. HOOK (first line): "Canada lo <jobs / PR / X> kosam chustunara? Ayithe Good News!" OR
-   "<Company> is hiring in Canada + India!" OR a big number ("Amazon Canada lo 9,000 Jobs! $24/hour!").
-2. WHAT: company / program + the headline fact (how many jobs, which roles, which cities, the date).
-3. CANADA PART: roles, locations, pay in CAD AND in rupees (e.g. "$103k CAD ante almost 63 LPA"),
-   eligibility in plain words ("Canada lo Work Permit / PR / PGWP unte YES").
-4. INDIA PART (if any): what people in India can do (freshers / any graduate / 2024-2026 batches,
-   LMIA / sponsorship, process: screening + assessment + interview). If it is NOT open from India,
-   say it straight ("India nunchi direct apply kudaradu").
-5. IMPORTANT / catch: who is NOT eligible, deadline, "competition high", and the scam line
-   ("Evaru dabbulu adigina ivvakandi - official site lo matrame apply cheyandi").
-6. CTA: 'Link kavala? Comment "<ONE KEYWORD IN CAPS>" - nenu official link DM chestha!'
-   then "Share with friends" + "Follow @kranthi.in.canada for genuine Canada jobs!"
-TOPIC PATTERNS SHE WINS WITH (copy the angle of the pattern exactly):
-""" + PATTERNS + """
-HARD RULES: only facts you verified; exact dates/numbers; no made-up jobs, pay or rules; never say
-"ee video lo" or name another creator. Official sources (canada.ca / IRCC / company careers page) beat media.
-She is not an agent: never promise a job or visa."""
+# Her most-viewed EDUCATIONAL reels (studied 2026-12-01, captions + covers). Each daily script uses ONE of these
+# formats, and no two scripts in a run use the same one. A = the format, not the topic: any fitting topic can use it.
+VIRAL_PATTERNS: dict[str, dict[str, str]] = {
+    "A": {"name": "BREAKING DOOR-OPEN", "reel": "'CANADA (PR) is BACK!' - OINP Workforce Priority Stream (248K views)",
+          "how": """25-40 s, 400-650 characters, very short lines, high energy.
+1. HOOK: "BIG BREAKING - Canada <PR / work permit / X> door open!" (or "<X> is BACK!").
+2. WHAT CHANGED: one line - who (province / IRCC / program) did what, on which DATE (old closed -> new open).
+3. THE LOW BAR: the single most surprising eligibility fact in plain words ("3 months experience unna vallu kuda...",
+   "employer support unte chalu"). Only if the facts say it.
+4. FIRST STEP: what to do now (EOI / profile / check eligibility on the official page).
+5. CTA: 'Meeku eligibility check kavala? Comment "<KEYWORD>" - DM lo full details + PDF pampistha!' + follow line."""},
+    "B": {"name": "FAMILY / BENEFIT EXPLAINER", "reel": "'CANADA (Super Visa) is BACK!' - 56-day processing (172K views)",
+          "how": """45-60 s, 800-1,100 characters, warm big-sister tone.
+1. HOOK: a wish question + good news: "Canada lo <parents ni pilavali / PR ravali / X> anukuntunara? Aithe good news!"
+2. HEADLINE NUMBER: the one official number (days / dollars / years) with its source and date.
+3. "Ee <visa/program> benefits enti ante:" 3 short tick points (benefits).
+4. "<year> lo BIG CHANGES kuda vachayi:" 2-3 arrow points (what is new / easier).
+5. WHY NOW: contrast with something paused / closing / harder, so today is the best time (only if facts say it).
+6. One-line honest disclaimer (average times vary, not a guarantee) when numbers are estimates.
+7. CTA: "Complete PDF guide (document checklist + step-by-step) ready chesa - nannu follow chesi '<KEYWORD>' ani comment
+   cheyandi, DM chestha!" """},
+    "C": {"name": "TOP-N LIST + SHEET", "reel": "'TOP 30 COMPANIES HIRING IN CANADA' (125K) and '60+ companies hiring' (26K)",
+          "how": """35-50 s, 600-900 characters.
+1. HOOK with the number + month: "TOP <N> <companies / jobs> hiring in Canada - <Month Year>!"
+2. SEASON / WHY NOW line ("<Month> best hiring season!") only if true for the facts.
+3. Name 3-5 of the biggest items fast (company / role, city, pay CAD + LPA if given).
+4. "<N>+ list with official links - verified <Month Year>".
+5. WORK-PERMIT TRUTH: who can apply from Canada vs from India, said exactly as the facts allow; if not open from
+   India, give the India fallback only if the facts have one.
+6. CTA: 'Full list kavala? Comment "LIST" - Excel sheet DM chestha!' + follow line."""},
+    "D": {"name": "COMPANY SPLIT CANADA | INDIA", "reel": "'Cognizant HIRING FRESHERS - any graduate' (124K) and 'Concentrix MASS HIRING' (88K)",
+          "how": """40-55 s, 650-950 characters.
+1. HOOK: "Canada lo good news - <Company> hiring!" (+ "Canada + India" if both).
+2. CANADA block: cities, 3-4 roles, pay CAD + LPA, eligibility ("Canada lo Work Permit / PR / PGWP unte...").
+3. Honest note about who fits (experienced vs freshers, special backgrounds) exactly as the facts show.
+4. INDIA block (only if the facts have India roles): roles, cities, freshers / any graduate, process.
+5. Scam line: company never charges a fee, apply only on the official careers site.
+6. CTA: 'Comment "<COMPANY NAME>" - official links PDF DM chestha!' + follow line."""},
+    "E": {"name": "TOP-3 COUNTDOWN, LAST ONE IS BEST", "reel": "'Searching JOBS IN CANADA?' - top 3 websites, last dhi miss avvakandi (73K)",
+          "how": """35-50 s, 600-900 characters.
+1. HOOK: "Canada lo <job / X> kosam chustunara? Top 3 <jobs / sites / tips> chepthunna - LAST dhi miss avvakandi!"
+2. 1st, 2nd, 3rd: each one line WHAT + one line WHO IT IS FOR ("freshers ki best", "high package", "stay kuda istharu").
+   Keep the strongest item for 3rd.
+3. BONUS: "Idi kaakunda inka <N> <items> PDF lo ready chesanu" (only N that really exist in the facts / list).
+4. Trust line: "All verified & free. No scam!" / official site only.
+5. CTA: 'Kavali ante comment lo "<KEYWORD>" ani type cheyandi - DM lo PDF pampistha (Message Requests check cheyandi)!'"""},
+    "F": {"name": "SHORTCUT EQUATION", "reel": "'30 Weeks Course = Canada PR!' - Nova Scotia CCA/ECE stream (62K)",
+          "how": """25-40 s, 400-700 characters, punchy.
+1. HOOK as an equation: "<short thing> = Canada <PR / work permit / job>!" built only from the facts.
+2. HOW: province + program / stream name + the exact requirement, in 2 lines.
+3. THE SURPRISE: the 'No experience needed' / 'no LMIA' / 'no IELTS' type fact - only if the facts say it.
+4. STATUS: "Stream STILL OPEN in <year>!" or the deadline, exactly as the official page says.
+5. CTA: 'Full <colleges / steps> list kavala? Comment "<KEYWORD>"' + "Save & Share"."""},
+    "G": {"name": "MYTH-BUST + URGENCY", "reel": "'CANADA | USA JOBS HIRING' - why you get no reply + 200+ companies (61K)",
+          "how": """40-55 s, 700-1,000 characters, direct and a little urgent.
+1. HOOK: the viewer's pain as a question ("Meeru apply chesina reply raleda? Interview call raleda?") or a myth
+   ("Work permit lekunda apply cheyalemu anukuntunara?").
+2. THE TRUTH: "Kani nijam cheppali ante..." - the real reason / the real rule, only from the facts
+   (no invented percentages).
+3. THE FIX: what to do instead (official site, right filter, right stream) + what you prepared for them.
+4. URGENCY only if real (deadline, draw, season, closing date from the facts).
+5. CTA: 'Comment "<KEYWORD>" - <list / template / steps> free ga DM chestha!' + follow line."""},
+    "H": {"name": "OFFICIAL NUMBERS - SAVE THIS", "reel": "'Canada lo PR kosam chustunara? BIG UPDATE' - IRCC 2026-28 plan (31K)",
+          "how": """40-55 s, 650-950 characters.
+1. HOOK: "Canada lo <PR / X> kosam chustunara? Aithe BIG UPDATE! Mundu ee video ni SAVE chesukondi - malli dorakadu!"
+2. Name the official source ("IRCC official <plan/draw/rule>").
+3. 4-6 tick lines, each ONE official number or category with what it means for Indians.
+4. TAKEAWAY: "So correct stream lo prepare avvandi!" (or the action that fits).
+5. CTA: 'Comment "<KEYWORD>" - full IRCC table PDF DM chestha!' + follow line."""},
+}
+
+# Which patterns each daily slot may use. The day's rotation decides the order, and a pattern is never used twice
+# in one run, so the five scripts always look different and consecutive days get a different lineup.
+SLOT_PATTERNS = {
+    "company": ["D"],
+    "jobs": ["E", "C", "G"],
+    "news": ["A", "H", "B", "F", "G"],
+    "evergreen": ["E", "F", "B", "G", "H", "A"],
+}
+
+
+def day_rotation(options: list[str], salt: int = 0) -> list[str]:
+    k = (NOW_IST.toordinal() + salt) % len(options)
+    return options[k:] + options[:k]
+
+
+def pick_pattern(slot: str, used: set[str], salt: int = 0, allowed: list[str] | None = None) -> str:
+    for p in day_rotation(SLOT_PATTERNS[slot], salt):
+        if p not in used and (allowed is None or p in allowed):
+            used.add(p)
+            return p
+    p = day_rotation(SLOT_PATTERNS[slot], salt)[0]
+    used.add(p)
+    return p
+
+
+def pattern_label(p: str) -> str:
+    v = VIRAL_PATTERNS[p]
+    return f"Pattern {p} {v['name']} - follows {v['reel']}"
+
+
+STYLE = """STYLE = kranthi.in.canada's EDUCATIONAL reels (re-learned from her most-viewed reels, 2026-12-01).
+Language: Telugu in English letters mixed with simple English (Tenglish), talking straight to the viewer
+("meeru", "chustunara?", "cheyandi"), friendly, confident, fast. Job / official words stay in English
+(Work Permit, PR, LMIA, EOI, Express Entry, PGWP). Numbers stay as digits. Short spoken lines, one idea per line.
+Every reel TEACHES one useful thing; no vlog talk, no filler, no greeting.
+Comment keyword = ONE short CAPS word tied to the topic (PR, VISA, LIST, JOB, COURSE, company name...).
+Always end with the follow line: "Follow @kranthi.in.canada for genuine Canada updates!"
+Where money / jobs / visas / LMIA are involved add the scam line ("Evaru dabbulu adigina ivvakandi - official site lo
+matrame apply cheyandi").
+HARD RULES: only facts you verified; exact dates/numbers; no made-up jobs, pay, percentages or rules; never say
+"ee video lo" or name another creator. Official sources (canada.ca / IRCC / province / Job Bank / company careers
+page) beat media. She is not an agent: never promise a job or visa."""
 
 
 EXAMPLE_COMPANY = """Canada lo IT jobs kosam chustunnara? Okta massive ga hire chestundi! Official careers site lo Toronto lo 40-50+ tech & product roles active ga unnai. Packages $114K nunchi $231K CAD varaku - ante almost 74 LPA nunchi 1.5 Crore! Mundu nannu follow ayyi 'OKTA' ani comment cheyandi - official apply link mee DM ki pampistanu!
@@ -818,20 +913,28 @@ PGWP/PR holders, families), deadlines/eligibility, and 2-4 source URLs. Bullet p
     return safe(gemini, prompt, False, True, default="") or ""
 
 
-def write_script(label: str, topic: str, context: str = "", example: str = "") -> dict[str, Any]:
-    facts = (research(topic) if label != "jobs" else "") or context
+def write_script(label: str, topic: str, context: str = "", example: str = "", pattern: str = "") -> dict[str, Any]:
+    facts = (research(topic) if label not in ("jobs", "evergreen") else "") or context
     ex = (f"""
-APPROVED EXAMPLE = FORMAT ONLY (the user wrote it): copy its structure, line order, tone and length.
-NEVER reuse its jobs, companies, cities or numbers - every job/company/number must come from TODAY'S facts above
+APPROVED EXAMPLE = TONE + LEVEL OF DETAIL ONLY (the user wrote it). The beat order comes from the PATTERN below.
+NEVER reuse its jobs, companies, cities or numbers - every job/company/number must come from TODAY'S facts
 (any job type: IT, non-IT, healthcare, trades, warehouse, freshers or experienced).
 ---
 {example}
 ---
-{FACT_RULES}
 """ if example else "")
-    prompt = f"""You write a 60-second reel script for Indians in / going to Canada and abroad.
+    pat = VIRAL_PATTERNS.get(pattern)
+    pat_txt = (f"""
+FORMAT FOR THIS SCRIPT = PATTERN {pattern} "{pat['name']}", copied from her viral reel {pat['reel']}.
+Follow these beats in this order, at this length. Today's other scripts use other patterns, so this one must
+clearly look and sound like THIS pattern (its own hook type, its own beat order):
+{pat['how']}
+""" if pat else "")
+    prompt = f"""You write a reel script for Indians in / going to Canada and abroad.
 {STYLE}
+{pat_txt}
 {ex}
+{FACT_RULES}
 TOPIC ({label}):
 {topic}
 
@@ -847,20 +950,99 @@ from official sites, no fee), then 5-7 hashtags incl. #CanadaJobs #KranthiInCana
 "key_facts": ["fact 1", "fact 2"], "fact_sources": ["URLs"]}}"""
     try:
         out = gemini(prompt)
+        if isinstance(out, list):
+            out = out[0] if out else {}
         out["script"] = re.sub(r"(?i)\b(according to|as per)\s+[A-Z][\w .&-]{1,40}[,:]?\s*", "", out.get("script", ""))
+        out["pattern"] = pattern
         return out
     except Exception as exc:
         return {"title": topic[:80], "script": f"[Gemini failed: {exc}]", "key_facts": [], "fact_sources": []}
 
 
+# Evergreen educational topics (like her Super Visa / course-to-PR / job-site reels). Facts come ONLY from the
+# official page text fetched at run time; a topic whose page cannot be read is skipped. One per day, rotating.
+EVERGREEN = [
+    {"key": "supervisa", "topic": "Parent & Grandparent Super Visa: who can invite, how long parents can stay, income (LICO) and insurance rules",
+     "urls": ["https://www.canada.ca/en/immigration-refugees-citizenship/services/visit-canada/parent-grandparent-super-visa.html"],
+     "fits": ["B", "H", "F"], "kw": "VISA"},
+    {"key": "fraud", "topic": "Canada job / LMIA / visa scams: the warning signs IRCC lists and how to protect yourself",
+     "urls": ["https://www.canada.ca/en/immigration-refugees-citizenship/services/protect-fraud.html"],
+     "fits": ["G", "E"], "kw": "SAFE"},
+    {"key": "ee-categories", "topic": "Express Entry category-based draws: which job categories get priority (healthcare, STEM, trades, French...)",
+     "urls": ["https://www.canada.ca/en/immigration-refugees-citizenship/services/immigrate-canada/express-entry/rounds-invitations/category-based-selection.html"],
+     "fits": ["H", "E", "A"], "kw": "PR"},
+    {"key": "pgwp", "topic": "PGWP eligibility: which students get a post-graduation work permit and the common mistakes",
+     "urls": ["https://www.canada.ca/en/immigration-refugees-citizenship/services/study-canada/work/after-graduation/eligibility.html"],
+     "fits": ["G", "F", "H"], "kw": "PGWP"},
+    {"key": "ns-graduates", "topic": "Nova Scotia International Graduates in Demand stream: which courses (CCA / ECE) lead to PR",
+     "urls": ["https://novascotiaimmigration.com/move-here/international-graduates-in-demand/"],
+     "fits": ["F", "B"], "kw": "COURSE"},
+    {"key": "aip", "topic": "Atlantic Immigration Program: PR with a job offer from an Atlantic Canada employer",
+     "urls": ["https://www.canada.ca/en/immigration-refugees-citizenship/services/immigrate-canada/atlantic-immigration.html"],
+     "fits": ["F", "B", "A"], "kw": "PR"},
+    {"key": "rural", "topic": "Rural Community Immigration Pilot: PR through a job in a smaller Canadian community",
+     "urls": ["https://www.canada.ca/en/immigration-refugees-citizenship/services/immigrate-canada/rural-franco-pilots/rural-immigration.html"],
+     "fits": ["F", "A", "B"], "kw": "RURAL"},
+    {"key": "caregivers", "topic": "Home care worker / caregiver pathways to Canada PR",
+     "urls": ["https://www.canada.ca/en/immigration-refugees-citizenship/services/immigrate-canada/caregivers.html"],
+     "fits": ["F", "B", "G"], "kw": "CARE"},
+    {"key": "ccb", "topic": "Canada Child Benefit for newcomer families: who gets it and how it is calculated",
+     "urls": ["https://www.canada.ca/en/revenue-agency/services/child-family-benefits/canada-child-benefit-overview.html"],
+     "fits": ["B", "H"], "kw": "CCB"},
+    {"key": "crs", "topic": "Express Entry CRS score: what gives the most points and how people raise it",
+     "urls": ["https://www.canada.ca/en/immigration-refugees-citizenship/services/immigrate-canada/express-entry/check-score.html"],
+     "fits": ["E", "H", "G"], "kw": "CRS"},
+    {"key": "spouse-owp", "topic": "Open work permit for spouses: who qualifies under the current rules",
+     "urls": ["https://www.canada.ca/en/immigration-refugees-citizenship/services/work-canada/permit/temporary/open-work-permit-spouse.html"],
+     "fits": ["G", "B", "F"], "kw": "SPOUSE"},
+]
+BROWSER_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/126.0 Safari/537.36", "Accept-Language": "en-CA,en;q=0.9"}
+
+
+def page_text(url: str, limit: int = 9000) -> str:
+    r = requests.get(url, headers=BROWSER_UA, timeout=25)
+    r.raise_for_status()
+    t = re.sub(r"(?is)<(script|style|nav|header|footer)[^>]*>.*?</\1>", " ", r.text)
+    m = re.search(r"(?is)<main[^>]*>(.*)</main>", t)
+    t = html.unescape(re.sub(r"<[^>]+>", " ", m.group(1) if m else t))
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:limit]
+
+
+def evergreen_pick(used: set[str]) -> tuple[dict[str, Any], str, str] | None:
+    """Today's evergreen topic (rotates by date) whose official page could be read, plus a pattern it fits."""
+    start = NOW_IST.toordinal() % len(EVERGREEN)
+    for item in EVERGREEN[start:] + EVERGREEN[:start]:
+        free = [p for p in item["fits"] if p not in used]
+        if not free:
+            continue
+        try:
+            text = "\n\n".join(f"OFFICIAL PAGE {u}:\n{page_text(u)}" for u in item["urls"])
+        except Exception as exc:
+            log(f"[EVERGREEN] skip {item['key']}: {exc}")
+            continue
+        if len(text) < 600:
+            continue
+        p = day_rotation(free)[0]
+        used.add(p)
+        log(f"[EVERGREEN] {item['key']} with pattern {p}")
+        return item, text, p
+    return None
+
+
+def evergreen_topic(item: dict[str, Any]) -> str:
+    return (f"EDUCATIONAL TOPIC (evergreen, not news): {item['topic']}.\nUse ONLY facts that appear in the official page "
+            f"text below (copy numbers exactly; if a number is not there, do not give one). Say the rules apply "
+            f"'as per the official IRCC / government page today'. Suggested comment keyword: {item['kw']}.\n"
+            f"Official links to DM: {', '.join(item['urls'])}")
+
+
 def jobs_topic(jobs: list[dict[str, Any]], scope: str) -> str:
     who = "Indians applying from India" if scope == "india" else "people already in Canada on PGWP / work permit / PR"
     lines = [f"- {j.get('company')}: {j.get('role')} ({j.get('location')}, {j.get('it_or_non_it')}, {j.get('level')}; "
-             f"{j.get('who_can_apply')}; salary {j.get('salary') or 'n/a'}; experience {j.get('experience') or 'n/a'}) {j.get('link')}" for j in jobs[:6]]
-    return (f"PATTERN P1 + P7: make it a 'Top {min(len(jobs), 10)} jobs list' reel (her #1 format): hook with the "
-            f"number, read out 3-4 best roles with pay (CAD + LPA) and city, say the rest are in the sheet, "
-            f"comment keyword for the full list. "
-            f"Real Canada Job Bank postings that are OPEN NOW (still accepting applications), open to {who}, IT and non-IT, freshers and "
+             f"{j.get('who_can_apply')}; salary {j.get('salary') or 'n/a'}; experience {j.get('experience') or 'n/a'}) {j.get('link')}" for j in jobs[:10]]
+    return (f"{len(jobs)} real Canada Job Bank postings that are OPEN NOW (still accepting applications), open to {who}, IT and non-IT, freshers and "
             f"experienced. Use ONLY these jobs and numbers; tell viewers to check the Job Bank link and apply only "
             f"on official sites, and warn that paying anyone for an LMIA is illegal:\n" + "\n".join(lines))
 
@@ -930,7 +1112,7 @@ def send_email(lines: list[str]) -> None:
         log("[EMAIL] skipped (no Gmail secrets)")
         return
     html = (f"<div style='font-family:Arial;line-height:1.6;color:#111'><h2>Canada-India Brief — {TODAY}</h2>"
-            + "".join(f"<p>{l}</p>" for l in lines) + f"<hr/><p><a href='{DOC_URL}'>Open the 2 scripts (Doc)</a></p></div>")
+            + "".join(f"<p>{l}</p>" for l in lines) + f"<hr/><p><a href='{DOC_URL}'>Open today's scripts (Doc)</a></p></div>")
     msg = MIMEMultipart("alternative")
     msg["Subject"], msg["From"], msg["To"] = f"Canada-India Brief — {TODAY}", GMAIL_ADDRESS, RECIPIENT_EMAIL
     msg.attach(MIMEText(html, "html"))
@@ -950,43 +1132,65 @@ def main() -> None:
     stories = safe(rank_stories, news, videos, default=[]) or []
     jobs_india, jobs_canada = safe(collect_jobs, default=([], [])) or ([], [])
 
-    top = stories[0] if stories else None  # best story of any kind
-
     def ctx(st: dict[str, Any]) -> str:
         return ("Headlines covering this story:\n" + "\n".join(st.get("refs", [])) + "\n"
                 + "\n".join(f"YouTube: {v['title']} - {v['description']}" for v in st.get("yt", [])[:2]))
 
-    # Script 1: ONE new company hiring for IT roles (user's Okta template)
+    used: set[str] = set()  # patterns already used today: every script gets a different one
+    slots: list[tuple[str, dict[str, Any] | None, list[str]]] = []
+
+    # 1) ONE new company hiring for IT roles (user rule) - Pattern D (Cognizant / Concentrix reels)
     spot = safe(company_spotlight, default=None)
     if spot:
-        label1 = f"{spot['company']} is hiring - IT roles in Canada" + (" + India" if spot["india"] else "")
-        s1 = write_script("jobs", company_topic(spot), example=EXAMPLE_COMPANY)
-        links1 = [spot["careers"]] + [x["link"] for x in spot["canada"][:5]]
+        p = pick_pattern("company", used)
+        lab = f"{spot['company']} is hiring - IT roles in Canada" + (" + India" if spot["india"] else "")
+        s = write_script("jobs", company_topic(spot), example=EXAMPLE_COMPANY, pattern=p)
+        slots.append((f"{lab} | {pattern_label(p)}", s, [spot["careers"]] + [x["link"] for x in spot["canada"][:5]]))
     else:
-        label1, s1, links1 = "IT company spotlight", None, []
+        slots.append(("IT company spotlight", None, []))
 
-    # Script 2: 3 Job Bank jobs Indians can apply for from India (user's 3-jobs template)
-    picks = india_jobs_pick(jobs_india)
+    # 2) Job Bank jobs Indians can apply for - rotates E (top-3 countdown) / C (top-N list) / G (myth-bust)
+    p = pick_pattern("jobs", used, salt=1)
+    picks = india_jobs_pick(jobs_india, 10 if p == "C" else 3)
     if picks:
-        label2 = "Canada jobs - apply from India (no work permit needed to apply)"
-        s2 = write_script("jobs", india_jobs_topic(picks), example=EXAMPLE_JOBS)
-        links2 = [x["link"] for x in picks]
+        lab = "Canada jobs - apply from India (no work permit needed to apply)"
+        s = write_script("jobs", india_jobs_topic(picks), example=EXAMPLE_JOBS if p == "E" else "", pattern=p)
+        slots.append((f"{lab} | {pattern_label(p)}", s, [x["link"] for x in picks]))
     elif jobs_canada:
-        label2, s2, links2 = "Canada jobs for PGWP / PR / work-permit holders", write_script("jobs", jobs_topic(jobs_canada, "canada")), []
+        lab = "Canada jobs for PGWP / PR / work-permit holders"
+        s = write_script("jobs", jobs_topic(jobs_canada, "canada"), pattern=p)
+        slots.append((f"{lab} | {pattern_label(p)}", s, [x["link"] for x in jobs_canada[:6]]))
     else:
-        label2, s2, links2 = "Jobs from India", None, []
+        used.discard(p)
+        slots.append(("Jobs from India", None, []))
 
-    # Script 3: the day's top immigration / overseas-Indians story
-    topic3 = (f"PATTERN {top.get('pattern', 'none')}: {top['headline']}. {top.get('what_happened', '')}") if top else None
-    s3 = write_script("Top immigration / overseas news", topic3, ctx(top)) if topic3 else None
-    links3 = top.get("refs", []) if top else []
+    # 3) + 4) the day's two biggest immigration / overseas-Indians stories, each in a different news pattern
+    for n, st in enumerate(stories[:2]):
+        p = pick_pattern("news", used, salt=2 + n)
+        topic = f"STORY ({st.get('pattern', 'none')}): {st['headline']}. {st.get('what_happened', '')}"
+        s = write_script("Immigration / overseas news", topic, ctx(st), pattern=p)
+        slots.append((f"News: {st['headline'][:70]} | {pattern_label(p)}", s, st.get("links", []) or st.get("refs", [])))
 
+    # 5) evergreen educational explainer from an official page (also fills any missing news slot)
+    while len(slots) < 5:
+        ev = evergreen_pick(used)
+        if not ev:
+            slots.append(("Educational explainer", None, []))
+            continue
+        item, text, p = ev
+        EVERGREEN.remove(item)  # not twice in one run
+        s = write_script("evergreen", evergreen_topic(item), text, pattern=p)
+        if s and not s.get("official_links_to_dm"):
+            s["official_links_to_dm"] = item["urls"]
+        slots.append((f"Educational: {item['topic'][:70]} | {pattern_label(p)}", s, item["urls"]))
+
+    lineup = ", ".join(f"{(s or {}).get('pattern') or '-'}" for _, s, _ in slots)
+    log(f"[SCRIPTS] {len(slots)} scripts, patterns today: {lineup}")
     text = ("==================================================\n"
             f"CANADA-INDIA DAILY — {NOW_IST.strftime('%d %b %Y, %I:%M %p IST')}\n"
+            f"{len(slots)} scripts, each in a different viral-reel pattern (today: {lineup})\n"
             "==================================================\n\n"
-            + script_block(1, label1, s1, links1)
-            + script_block(2, label2, s2, links2)
-            + script_block(3, "Top immigration / overseas-Indians story", s3, links3)
+            + "".join(script_block(i, lab, s, links) for i, (lab, s, links) in enumerate(slots, 1))
             + (f"{spot['company'].upper()} - ALL CANADA IT ROLES (official)\n"
                + "".join(f"  • {x['role']} | {x['location']} | posted {x['posted']}\n    {x['link']}\n" for x in spot["canada"])
                + "".join(f"  • [INDIA] {x['role']} | {x['location']} | posted {x['posted']}\n    {x['link']}\n" for x in spot["india"])
@@ -995,11 +1199,10 @@ def main() -> None:
             + jobs_block("JOBS FOR PEOPLE IN CANADA (PGWP / PR / WORK PERMIT)", jobs_canada)
             + stories_block(stories) + "\n")
     safe(write_doc, google_creds(), text)
-    safe(send_email, [f"<b>Script 1 ({label1}):</b> {(s1 or {}).get('title', 'nothing strong today')}",
-                      f"<b>Script 2 ({label2}):</b> {(s2 or {}).get('title', 'nothing strong today')}",
-                      f"<b>Script 3 (news):</b> {(s3 or {}).get('title', 'nothing strong today')}",
-                      f"IT company today: {spot['company'] if spot else '-'}. Jobs found: {len(jobs_india)} for Indians in India, {len(jobs_canada)} for PGWP/PR/work-permit holders. "
-                      f"Stories tracked: {len(stories)}."])
+    safe(send_email, [f"<b>Script {i} ({lab}):</b> {(s or {}).get('title', 'nothing strong today')}"
+                      for i, (lab, s, _) in enumerate(slots, 1)]
+         + [f"IT company today: {spot['company'] if spot else '-'}. Jobs found: {len(jobs_india)} for Indians in India, "
+            f"{len(jobs_canada)} for PGWP/PR/work-permit holders. Stories tracked: {len(stories)}."])
     log("[DONE]")
 
 
