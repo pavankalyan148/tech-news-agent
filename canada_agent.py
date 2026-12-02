@@ -587,7 +587,7 @@ def _is_india(loc: str) -> bool:
 
 
 def _wd_post(base: str, body: dict[str, Any]) -> dict[str, Any]:
-    for wait in (0, 6, 15, 30):
+    for wait in (0, 8):
         time.sleep(wait)
         r = requests.post(base + "/jobs", json=body, headers={**UA, "Content-Type": "application/json",
                                                                "Accept": "application/json"}, timeout=30)
@@ -646,6 +646,40 @@ def workday_jobs(host: str, tenant: str, site: str, where: str, max_detail: int 
     return out
 
 
+def eightfold_jobs(host: str, domain: str, where: str, max_detail: int = 25) -> list[dict[str, Any]]:
+    """Official Eightfold careers site (e.g. jobs.nvidia.com). Workday blocks servers, this one does not."""
+    hdr = {"User-Agent": BROWSER_UA["User-Agent"], "Accept": "application/json"}
+    loc = "Canada" if where == "canada" else "India"
+    check = _is_canada if where == "canada" else _is_india
+    out: list[dict[str, Any]] = []
+    for start in range(0, 60, 10):
+        d = requests.get(f"https://{host}/api/pcsx/search", headers=hdr, timeout=30,
+                         params={"domain": domain, "query": "", "location": loc, "start": start,
+                                 "sort_by": "timestamp"}).json().get("data", {})
+        pos = d.get("positions", [])
+        for p in pos:
+            locs = [l for l in p.get("locations", []) if check(l)]
+            if not locs or len(out) >= max_detail:
+                continue
+            dt = datetime.fromtimestamp(p.get("postedTs") or p.get("creationTs") or 0, tz=timezone.utc)
+            if (NOW_UTC - dt) > timedelta(days=60):
+                continue
+            text = ""
+            try:
+                x = requests.get(f"https://{host}/api/pcsx/position_details", headers=hdr, timeout=30,
+                                 params={"position_id": p["id"], "domain": domain, "hl": "en"}).json().get("data", {})
+                text = _plain(x.get("jobDescription", ""))
+                time.sleep(0.3)
+            except Exception as exc:
+                log(f"[EIGHTFOLD WARN] {p.get('name')}: {exc}")
+            out.append({"role": p.get("name", ""), "location": " / ".join(locs), "posted": dt.strftime("%d %b"),
+                        "link": f"https://{host}{p.get('positionUrl', '')}", "text": text,
+                        "workplace": p.get("workLocationOption", "")})
+        if len(pos) < 10 or len(out) >= max_detail:
+            break
+    return out
+
+
 def greenhouse_where(slug: str, where: str) -> list[dict[str, Any]]:
     data = requests.get(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true", headers=UA, timeout=40).json()
     check = _is_canada if where == "canada" else _is_india
@@ -678,8 +712,7 @@ def ashby_where(slug: str, where: str) -> list[dict[str, Any]]:
 # Famous companies people talk about online, each with an OFFICIAL careers API that lists Canada + India roles.
 # kind: wd = Workday (host, tenant, site) | gh = Greenhouse | ab = Ashby | amazon
 FAMOUS = {
-    "Nvidia": ("wd", ("nvidia.wd5.myworkdayjobs.com", "nvidia", "NVIDIAExternalCareerSite"),
-               "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite"),
+    "Nvidia": ("ef", ("jobs.nvidia.com", "nvidia.com"), "https://jobs.nvidia.com/careers"),
     "Salesforce": ("wd", ("salesforce.wd12.myworkdayjobs.com", "salesforce", "External_Career_Site"),
                    "https://salesforce.wd12.myworkdayjobs.com/External_Career_Site"),
     "Intel": ("wd", ("intel.wd1.myworkdayjobs.com", "intel", "External"), "https://intel.wd1.myworkdayjobs.com/External"),
@@ -705,6 +738,8 @@ TREND_REPEAT_DAYS = 21  # a famous company comes back only after this many days
 
 def famous_jobs(name: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     kind, ref, _ = FAMOUS[name]
+    if kind == "ef":
+        return eightfold_jobs(*ref, "canada"), eightfold_jobs(*ref, "india")
     if kind == "wd":
         return workday_jobs(*ref, "canada"), workday_jobs(*ref, "india")
     if kind == "amazon":
