@@ -1,33 +1,45 @@
 #!/usr/bin/env python3
 """
-Dhairyam Daily Viral Agent (v3, 01-Dec-2026) — runs once a day on GitHub Actions (~08:15 IST trigger).
+Dhairyam.tech Daily Agent (v4, 02-Dec-2026) — runs once a day on GitHub Actions (11:00 IST trigger).
 
-3 scripts a day:
-  1. INSTAGRAM VIRAL REEL — NO hashtags. Goes through the reels tabs of India talking-head / explainer
-     creators reel by reel (newest first). 30K+ likes -> opens the comments -> 5+ comments in the last 2 h
-     = still viral -> added to the Sheet. Stops at 3 reels. A reel with 100K+ likes gets its spoken script
-     pulled (Gemini transcribes the video). Creators list: defaults + Sheet tab "Creators" (column A).
-  2. DHAIRYAM.TECH STORY — a unique tech/innovation story that helps humanity (India first, 70%+ tech).
-     If a MAJOR news highlight happened today (Tesla / Nvidia / OpenAI level, 5+ outlets) it replaces the
-     story. If no story is found, the latest big AI update is used.
-  3. DHAIRYAM.TECH AI BOOM — the AI story with the most outlets + public reaction (24 h -> 48 h).
-YouTube top India education videos still go to the Sheet as ideas (no script).
-Output: Google Doc (today's 3 scripts), Sheet (Creatives = today, History = every day), Gmail summary.
+ONLY 2 scripts a day, both Tenglish (Telugu in English letters) for the Dhairyam.tech page:
+
+  SCRIPT 1 — CREATORS' TOPIC (~1 min 30 s)
+     1. Checks the YouTube channels of the top tech / AI creators (TechLinked, Vaibhav Sisinty, Varun Mayya,
+        AI Explained, Fireship, MKBHD, ... + Sheet tab "YT Creators") and searches YouTube every day for more
+        big AI/tech creators. Only videos from the last 3 days.
+     2. Keeps videos doing VERY well for that channel (views vs the channel's own normal, adjusted for age).
+     3. Groups them by topic: the topic most creators are talking about wins.
+     4. Gemini watches the best videos (transcript + main points). A video that is ENTIRELY a paid promotion
+        is skipped (a short sponsor segment is fine, it is just ignored).
+     5. Gemini checks big tech news sites / official blogs (Google Search) that the topic is real and booming.
+     6. Writes the reel from the creators' main points + the confirmed facts, for a Telugu audience.
+
+  SCRIPT 2 — BOOMING NEWS (as usual, ~60-70 s)
+     1. Reads 30+ big tech / AI news sites and official blogs (RSS), last 24 h (48 h if nothing).
+     2. Finds the story posted by the most DIFFERENT sites (5-6+, 10+ = huge).
+     3. Opens those articles, keeps the points that are COMMON across them, turns them into keywords,
+        and writes the script only from those common points.
+
+Output: Email (both full scripts), Google Doc (today's 2 scripts), Sheet (Creatives = today, History = all days).
 """
 
 import json
 import os
 import re
 import smtplib
+import statistics
 import time
 from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from html import escape, unescape
 from typing import Any
 
 import feedparser
 import requests
 from google import genai
+from google.genai import types
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
@@ -36,7 +48,6 @@ from googleapiclient.discovery import build
 # =============================================================================
 YOUTUBE_API_KEY = os.environ["YOUTUBE_API_KEY"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-APIFY_API_TOKEN = os.environ["APIFY_API_TOKEN"]
 GOOGLE_SERVICE_ACCOUNT_JSON = os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]
 GMAIL_ADDRESS = os.environ["GMAIL_ADDRESS"]
 GMAIL_APP_PASSWORD = os.environ["GMAIL_APP_PASSWORD"]
@@ -45,14 +56,13 @@ RECIPIENT_EMAIL = os.getenv("RECIPIENT_EMAIL") or GMAIL_ADDRESS
 GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID") or "1GEwWnaDXbYmGelRp8X4Q-XsLo6uT6WQyc-_DOnC__Iw"
 GOOGLE_SHEET_TAB = os.getenv("GOOGLE_SHEET_TAB") or "Creatives"
 GOOGLE_HISTORY_TAB = os.getenv("GOOGLE_HISTORY_TAB") or "History"
+GOOGLE_YT_CREATORS_TAB = os.getenv("GOOGLE_YT_CREATORS_TAB") or "YT Creators"
 GOOGLE_DOC_ID = os.getenv("GOOGLE_DOC_ID") or "1siaaj87QPg1_M_h8F3tftZYDFthMvtCJjQiQwDhUgPs"
 SHEET_URL = f"https://docs.google.com/spreadsheets/d/{GOOGLE_SHEET_ID}/edit"
 DOC_URL = f"https://docs.google.com/document/d/{GOOGLE_DOC_ID}/edit"
+DRY_RUN = os.getenv("DRY_RUN") == "1"   # test: no Sheet/Doc/email writes, prints everything
 
 
-# =============================================================================
-# RULES (change any of these as GitHub "Variables" without touching code)
-# =============================================================================
 def env_int(name: str, default: int) -> int:
     try:
         return int(os.getenv(name) or default)
@@ -67,119 +77,89 @@ def env_float(name: str, default: float) -> float:
         return default
 
 
-# INSTAGRAM = Reels-tab method (NO hashtags, user rule 01-Dec-2026):
-# open the reels tab, go reel by reel (newest first); a reel with 30K+ likes -> open comments;
-# 5+ comments in the last 2 h = still going viral -> add to the Sheet. Stop at 3 reels.
-# A reel with 100K+ likes -> pull its spoken script (transcript).
-IG_LIKES_MIN = env_int("IG_LIKES_MIN", 30_000)
-IG_SCRIPT_LIKES = env_int("IG_SCRIPT_LIKES", 100_000)
-IG_RECENT_COMMENTS_MIN = env_int("IG_RECENT_COMMENTS_MIN", 5)
-IG_COMMENT_HOURS = env_int("IG_COMMENT_HOURS", 2)
-IG_WANTED = env_int("IG_WANTED", 3)
-IG_REELS_PER_CREATOR = env_int("IG_REELS_PER_CREATOR", 3)   # newest reels per reels tab
-IG_MAX_AGE_HOURS = env_int("IG_MAX_AGE_HOURS", 72)
-IG_COMMENTS_PER_CHECK = env_int("IG_COMMENTS_PER_CHECK", 12)
-IG_MAX_COMMENT_CHECKS = env_int("IG_MAX_COMMENT_CHECKS", 5)
-# Apify ~ $0.0026 per result. ~120/day ~ $9/month.
-APIFY_MAX_RESULTS_PER_DAY = env_int("APIFY_MAX_RESULTS_PER_DAY", 120)
-_apify_used = 0
-
-YT_MIN_VIEWS = env_int("YT_MIN_VIEWS", 100_000)
-YT_MAX_SUBS = env_int("YT_MAX_SUBS", 300_000)          # "small channel"
-YT_MIN_OUTLIER = env_float("YT_MIN_OUTLIER", 1.0)      # views / subscribers
-YT_MIN_RECENT_COMMENTS = env_int("YT_MIN_RECENT_COMMENTS", 3)  # viewer comments in last 3 h
-YT_MIN_DURATION_SEC = env_int("YT_MIN_DURATION_SEC", 240)      # long video = 4 min+
-
-NEWS_MIN_SOURCES = env_int("NEWS_MIN_SOURCES", 3)
-MAJOR_MIN_SOURCES = env_int("MAJOR_MIN_SOURCES", 5)
-WINDOWS_HOURS = [12, 24, 48]
+# =============================================================================
+# RULES (change any of these as GitHub "Variables" without touching code)
+# =============================================================================
+YT_LOOKBACK_HOURS = env_int("YT_LOOKBACK_HOURS", 72)        # "posted in the last 2-3 days"
+YT_MIN_PERF = env_float("YT_MIN_PERF", 0.9)                 # views vs channel's normal (age-adjusted)
+YT_MIN_VIEWS = env_int("YT_MIN_VIEWS", 25_000)
+YT_MIN_DURATION_SEC = env_int("YT_MIN_DURATION_SEC", 180)   # no Shorts
+YT_DISCOVERY_MIN_SUBS = env_int("YT_DISCOVERY_MIN_SUBS", 200_000)
+YT_WATCH_MAX = env_int("YT_WATCH_MAX", 4)                   # max videos Gemini watches per run
+SCRIPT1_CHARS = (env_int("SCRIPT1_MIN_CHARS", 1_400), env_int("SCRIPT1_MAX_CHARS", 1_800))   # ~1 min 30 s
+SCRIPT2_CHARS = (env_int("SCRIPT2_MIN_CHARS", 800), env_int("SCRIPT2_MAX_CHARS", 1_250))
+NEWS_MIN_SITES = env_int("NEWS_MIN_SITES", 5)
+NEWS_HUGE_SITES = env_int("NEWS_HUGE_SITES", 10)
+ARTICLES_TO_READ = env_int("ARTICLES_TO_READ", 8)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 NOW_UTC = datetime.now(timezone.utc)
 NOW_IST = NOW_UTC.astimezone(IST)
 
-# What fits the pages (learned from @dr.dhairyam's top reels: phone/tech facts,
-# defence & geopolitics, India real-hero stories, Telugu audience).
-NICHE = """
-Dhairyam pages (Telugu audience, India first):
-- Tech & AI: new AI tools/models, big tech company moves, gadgets, how-tech-works facts
-  (e.g. "how your phone knows you touched it"), cybersecurity, space & science breakthroughs.
-- Defence & geopolitics: Indian armed forces, weapons tech, India vs world, US/China/Russia moves
-  that affect India, global events that change everyday life (flights grounded, sanctions, wars).
-- Educational facts & India real-hero stories (a doctor, police officer or common person doing
-  something big), money/economy facts that matter to Indians, untold stories behind famous Indian
-  events/photos/wars (e.g. "who took this 26/11 photo"), history explained on its anniversary.
-NOT a fit: memes, dance, comedy skits, celebrity gossip, movie promotions, product ads,
-religious/political party content, pure entertainment, sports highlights.
-"""
+# Reference creators (user, 02-Dec-2026): TechLinked + Vaibhav Sisinty + Varun Mayya, and the top AI / tech
+# creators in the US, UK and India. Add more without code: Sheet tab "YT Creators", column A = channel URL,
+# @handle or channel id.
+YT_CREATORS = {
+    "UCeeFfhMcJa1kjtfZAGskOCA": "TechLinked",
+    "UClXAalunTPaX1YV185DWUeg": "Vaibhav Sisinty",
+    "UCsQoiOrh7jzKmE8NBofhTnQ": "Varun Mayya",
+    "UCNJ1Ymd5yFuUPtn21xtRbbw": "AI Explained",
+    "UCqcbQf6yw5KzRoDDcZ_wBSw": "Wes Roth",
+    "UCbY9xX3_jW5c2fjlZVBI4cg": "TheAIGRID",
+    "UCawZsQWqfGSbCI5yjkdVkTA": "Matthew Berman",
+    "UChpleBmo18P08aKCIgti38g": "Matt Wolfe",
+    "UCsBjURrPoezykLs9EqgamOA": "Fireship",
+    "UCbfYPyITQ-7l4upoX8nvctg": "Two Minute Papers",
+    "UCBJycsmduvYEL83R_U4JriQ": "Marques Brownlee",
+    "UCMiJRAwDNSNzuYeN2uWa0pA": "Mrwhosetheboss",
+    "UC415bOPUcGSamy543abLmRA": "Cleo Abram",
+    "UC4QZ_LsYcvcq7qOsOhpAX4A": "ColdFusion",
+    "UCbRP3c757lWg9M-U7TyEkXA": "Theo - t3.gg",
+    "UCY6N8zZhs2V7gNTUxPuKWoQ": "Ishan Sharma",
+}
+# Daily YouTube search for more big AI / tech creators (last 3 days, most viewed).
+YT_DISCOVERY_QUERIES = ["AI news", "tech news this week", "new AI model", "AI tools update"]
 
-# INSTAGRAM = talking-head / educational reels going viral in India (user, 01-Dec-2026).
-IG_NICHE = """
-Talking-head or educational reels going viral in India (a person explaining something on camera, or an
-educational explainer). Topics: tech & AI, science and body facts, India real heroes and innovations,
-young achievers, money/economy facts, geopolitics & defence, history and untold stories, health wins.
-NOT a fit: memes, dance, comedy skits, celebrity gossip, movies, music, product ads, sports highlights,
-party politics, religious preaching, pure entertainment or vlogs.
-"""
-
-# Default Reels tabs to go through (India talking-head / explainer creators). Add more without code:
-# put handles in column A of the Sheet tab "Creators", or the Actions variable IG_EXTRA_HANDLES.
-IG_CREATORS = [
-    "dr.dhairyam", "thinkschool", "abhiandniyu", "dhruvrathee", "rajshamani", "thevarunmayya",
-    "vaibhavsisinty", "ishansharma7390", "ankurwarikoo", "labourlawadvisor", "mohakmangal", "aevytv",
-    "techburner", "sharan.hegde", "thebetterindia", "joshtalksofficial", "nitishrajput", "studyiq",
-]
-GOOGLE_CREATORS_TAB = os.getenv("GOOGLE_CREATORS_TAB") or "Creators"
-
-# DHAIRYAM.TECH content (learned from @dhairyam.tech reels, 01-Dec-2026, reels 3+ only):
-# "13-YEAR-OLD did what BILLIONAIRES couldn't? Corn waste = clean water" 1.3M, "Your finger is ELECTRIC?" 981K,
-# "America GROUNDED ALL flights" 509K, "Indian doctor did heart surgery from 20,000 km away, 5 Cr robot beat
-# 20 Cr foreign robot", "70% websites hacked? PHP2Shell". Hook = big claim + number + India pride.
-TECH_STORY_RULES = """DHAIRYAM.TECH STORY RULES (user, 01-Dec-2026):
-- Unique human stories about TECH/INNOVATION that help humanity, that Indians connect to.
-- Best: an Indian (student, kid, doctor, farmer, startup, scientist, village innovator) built something that helps
-  people, e.g. a 13-year-old turning corn waste into a water filter, a Rs5 crore Indian surgical robot beating a
-  Rs20 crore foreign one, AI that saves dancing sloth bears / wildlife / farmers / patients. Recognised or not.
-- Also great: anyone in the world who built something truly unique that helps humans (medicine, disability,
-  climate, safety, rescue), told so Indians feel it.
-- At least 70% of stories must be tech/AI/engineering. Not politics, not celebrities, not product launches.
-- The story must be real and checkable (news article, official page, research paper, or video of the person)."""
-
-# YOUTUBE = the top education (and tech) videos working in India right now.
-YT_NICHE = """
-Educational YouTube videos for an Indian audience: explainers, science, history, geopolitics, defence,
-economy/money, general knowledge, exam/UPSC-style current affairs, how-things-work, tech explained.
-NOT a fit: entertainment, vlogs, music, movie reviews/trailers, gaming streams, comedy, news-channel live
-streams, cricket/sports, religious discourse, party-political rants, pure product unboxing.
-"""
-
-# Big media / news networks: never treated as a "small channel" outlier.
-BIG_MEDIA_BLOCKLIST = re.compile(
-    r"\b(cnn|bbc|fox|nbc|abc news|cbs|msnbc|reuters|bloomberg|cnbc|al jazeera|sky news|"
-    r"wion|ndtv|india today|aaj tak|times of india|republic|zee|abp|tv9|ntv|sakshi|etv|"
-    r"news18|hindustan times|the hindu|firstpost|dw news|france 24|wsj|wall street journal|"
-    r"new york times|washington post|guardian|vice|insider|the verge|wired|cnet|mkbhd|"
-    r"linus tech tips|unbox therapy|mrwhosetheboss)\b",
-    re.I,
-)
-
-YT_BASE_QUERIES = [
-    "AI news", "new AI tool", "tech news today", "how it works technology",
-    "India defence technology", "geopolitics India", "science breakthrough", "tech explained",
-]
-
+# 30+ big tech / AI news sites and official blogs (all tested 02-Dec-2026).
 NEWS_FEEDS = [
-    ("Google News Tech (US)", "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=en-US&gl=US&ceid=US:en"),
-    ("Google News Tech (IN)", "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=en-IN&gl=IN&ceid=IN:en"),
-    ("Google News Science", "https://news.google.com/rss/headlines/section/topic/SCIENCE?hl=en-US&gl=US&ceid=US:en"),
     ("TechCrunch", "https://techcrunch.com/feed/"),
     ("The Verge", "https://www.theverge.com/rss/index.xml"),
     ("Ars Technica", "https://feeds.arstechnica.com/arstechnica/index"),
     ("Wired", "https://www.wired.com/feed/rss"),
-    ("MIT Tech Review", "https://www.technologyreview.com/feed/"),
+    ("MIT Technology Review", "https://www.technologyreview.com/feed/"),
+    ("Engadget", "https://www.engadget.com/rss.xml"),
+    ("ZDNet", "https://www.zdnet.com/news/rss.xml"),
+    ("CNET", "https://www.cnet.com/rss/news/"),
+    ("9to5Google", "https://9to5google.com/feed/"),
+    ("9to5Mac", "https://9to5mac.com/feed/"),
+    ("The Register", "https://www.theregister.com/headlines.atom"),
+    ("Gizmodo", "https://gizmodo.com/feed"),
+    ("Tom's Hardware", "https://www.tomshardware.com/feeds/all"),
+    ("Android Authority", "https://www.androidauthority.com/feed/"),
+    ("TechRadar", "https://www.techradar.com/rss"),
+    ("The Next Web", "https://thenextweb.com/feed"),
+    ("Mashable", "https://mashable.com/feeds/rss/tech"),
+    ("Business Insider", "https://feeds.businessinsider.com/custom/all"),
+    ("CNBC Tech", "https://www.cnbc.com/id/19854910/device/rss/rss.html"),
+    ("BBC Technology", "https://feeds.bbci.co.uk/news/technology/rss.xml"),
+    ("The Guardian Tech", "https://www.theguardian.com/technology/rss"),
+    ("NYT Technology", "https://rss.nytimes.com/services/xml/rss/nyt/Technology.xml"),
+    ("SiliconANGLE", "https://siliconangle.com/feed/"),
+    ("The Decoder", "https://the-decoder.com/feed/"),
+    ("MarkTechPost", "https://www.marktechpost.com/feed/"),
+    ("Gadgets360", "https://feeds.feedburner.com/gadgets360-latest"),
+    ("Livemint Tech", "https://www.livemint.com/rss/technology"),
+    ("ET Tech", "https://economictimes.indiatimes.com/tech/rssfeeds/13357270.cms"),
+    ("Indian Express Tech", "https://indianexpress.com/section/technology/feed/"),
+    ("Analytics India Magazine", "https://analyticsindiamag.com/feed/"),
+    ("Hindustan Times Tech", "https://www.hindustantimes.com/feeds/rss/technology/rssfeed.xml"),
+    ("OpenAI News", "https://openai.com/news/rss.xml"),
+    ("Google Blog", "https://blog.google/rss/"),
+    ("Nvidia Blog", "https://blogs.nvidia.com/feed/"),
+    ("Microsoft Blog", "https://blogs.microsoft.com/feed/"),
+    ("Hugging Face Blog", "https://huggingface.co/blog/feed.xml"),
 ]
-NEWS_SEARCH_TERMS = ["AI", "OpenAI OR Google OR Nvidia OR Apple OR Microsoft", "Tesla OR SpaceX OR Elon Musk",
-                     "India technology", "AI model launch", "cyber attack OR data breach"]
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
 
 
 def log(msg: str) -> None:
@@ -221,15 +201,17 @@ def discover_gemini_models() -> list[str]:
 
 
 GEMINI_MODELS = discover_gemini_models()
+GOOD_MODELS = [m for m in GEMINI_MODELS if "lite" not in m] or GEMINI_MODELS   # lite models research badly
 
 
-def call_gemini(prompt: str, want_json: bool = True, search: bool = False) -> Any:
+def call_gemini(prompt: Any, want_json: bool = True, search: bool = False, models: list[str] | None = None,
+                extra_config: dict[str, Any] | None = None) -> Any:
     """Call Gemini with model fallback. search=True lets Gemini use Google Search (research)."""
     last_err: Exception | None = None
-    for model_name in GEMINI_MODELS:
+    for model_name in models or GEMINI_MODELS:
         for attempt in range(2):
             try:
-                config: dict[str, Any] = {}
+                config: dict[str, Any] = dict(extra_config or {})
                 if search:
                     config["tools"] = [{"google_search": {}}]
                 elif want_json:
@@ -238,8 +220,7 @@ def call_gemini(prompt: str, want_json: bool = True, search: bool = False) -> An
                 text = (resp.text or "").strip()
                 if not want_json:
                     return text
-                text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.M).strip()
-                return json.loads(text)
+                return json_from_text(text) if search else json.loads(re.sub(r"^```(?:json)?|```$", "", text, flags=re.M).strip())
             except Exception as exc:
                 last_err = exc
                 log(f"[GEMINI WARN] {model_name} try {attempt + 1}: {str(exc)[:160]}")
@@ -247,23 +228,16 @@ def call_gemini(prompt: str, want_json: bool = True, search: bool = False) -> An
     raise RuntimeError(f"All Gemini models failed: {last_err}")
 
 
-def niche_filter(items: list[dict[str, Any]], text_key: str, kind: str, niche: str = NICHE) -> dict[str, dict[str, Any]]:
-    """Ask Gemini which items fit the niche AND are educational. Returns {id: {fit, reason}}."""
-    if not items:
+def json_from_text(text: str) -> dict[str, Any]:
+    """Pull the first JSON object out of a Google-Search-grounded reply (JSON mode is not allowed with search)."""
+    text = re.sub(r"```(?:json)?", "", text or "")
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
         return {}
-    payload = [{"id": it["id"], "text": str(it.get(text_key, ""))[:300]} for it in items]
-    prompt = f"""You screen {kind} for these pages:
-{niche}
-For EACH item decide: is it in the niche AND educational/informative (teaches, explains or reports
-something real), not entertainment? Be strict.
-Return JSON: {{"results": [{{"id": "...", "fit": true/false, "topic": "3-6 word topic", "reason": "max 12 words"}}]}}
-ITEMS: {json.dumps(payload, ensure_ascii=False)}"""
     try:
-        data = call_gemini(prompt)
-        return {str(r.get("id")): r for r in data.get("results", [])}
-    except Exception as exc:
-        log(f"[NICHE WARN] Gemini screening failed ({exc}); keeping all {kind}.")
-        return {it["id"]: {"fit": True, "topic": "", "reason": "not screened (Gemini down)"} for it in items}
+        return json.loads(m.group(0))
+    except ValueError:
+        return {}
 
 
 # =============================================================================
@@ -287,11 +261,14 @@ def parse_dt(value: Any) -> datetime | None:
     if not value:
         return None
     try:
-        if isinstance(value, (int, float)):
-            return datetime.fromtimestamp(value, tz=timezone.utc)
         return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+def entry_time(entry: Any) -> datetime | None:
+    pp = entry.get("published_parsed") or entry.get("updated_parsed")
+    return datetime(*pp[:6], tzinfo=timezone.utc) if pp else None
 
 
 def yt_get(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -303,534 +280,408 @@ def yt_get(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-# =============================================================================
-# 1. MAJOR TECH NEWS (12 h -> 24 h -> 48 h, booming = covered by many outlets)
-# =============================================================================
-def collect_news(hours: int) -> list[dict[str, Any]]:
-    cutoff = NOW_UTC - timedelta(hours=hours)
-    feeds = list(NEWS_FEEDS)
-    for term in NEWS_SEARCH_TERMS:
-        q = requests.utils.quote(f"{term} when:{hours}h")
-        feeds.append((f"Google News search: {term}", f"https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"))
-
-    items: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for feed_name, url in feeds:
-        try:
-            parsed = feedparser.parse(url)
-            for entry in parsed.entries[:25]:
-                pp = entry.get("published_parsed") or entry.get("updated_parsed")
-                if not pp:
-                    continue
-                pub = datetime(*pp[:6], tzinfo=timezone.utc)
-                if pub < cutoff:
-                    continue
-                title = (entry.get("title") or "").strip()
-                link = (entry.get("link") or "").strip()
-                outlet = (entry.get("source") or {}).get("title") or feed_name
-                if title and link and title not in seen:
-                    seen.add(title)
-                    items.append({"id": f"n{len(items)}", "outlet": outlet, "title": title, "url": link,
-                                  "hours_ago": round(hours_since(pub), 1)})
-        except Exception as exc:
-            log(f"[RSS WARN] {feed_name}: {exc}")
-
+def safe(fn, *args, default=None):
     try:
-        cutoff_ts = int(cutoff.timestamp())
-        r = requests.get("https://hn.algolia.com/api/v1/search", timeout=15, params={
-            "tags": "story", "numericFilters": f"created_at_i>{cutoff_ts},points>100", "hitsPerPage": 25})
-        for hit in r.json().get("hits", []):
-            if hit.get("url") and hit.get("title"):
-                items.append({"id": f"n{len(items)}", "outlet": "Hacker News",
-                              "title": hit["title"], "url": hit["url"],
-                              "hn_points": hit.get("points", 0), "hn_comments": hit.get("num_comments", 0)})
+        return fn(*args)
     except Exception as exc:
-        log(f"[HN WARN] {exc}")
-    return items
+        log(f"[ERROR] {fn.__name__}: {exc}")
+        return default
 
 
-def json_from_text(text: str) -> dict[str, Any]:
-    """Pull the first JSON object out of a Google-Search-grounded reply (JSON mode is not allowed with search)."""
-    text = re.sub(r"```(?:json)?", "", text or "")
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        return {}
+# =============================================================================
+# SCRIPT 1: TOP CREATORS' TOPIC
+# =============================================================================
+def resolve_channel(ref: str) -> str:
+    """Channel URL / @handle / id -> channel id (Sheet tab 'YT Creators')."""
+    ref = ref.strip()
+    m = re.search(r"(UC[\w-]{22})", ref)
+    if m:
+        return m.group(1)
+    handle = re.sub(r"^.*youtube\.com/|/.*$", "", ref).lstrip("@")
+    if not handle:
+        return ""
     try:
-        return json.loads(m.group(0))
-    except ValueError:
-        return {}
-
-
-def find_major_news(items: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """A really big headline today (Tesla / Nvidia / OpenAI level) replaces the innovation story."""
-    if not items:
-        return None
-    prompt = f"""You are the news editor for Dhairyam.tech (Telugu, India-first tech page).
-Is there ONE MAJOR highlight in these last-24h headlines: a giant name (Tesla, Nvidia, OpenAI, Apple, Google,
-Microsoft, Meta, SpaceX, Elon Musk, Anthropic, ISRO, Samsung...) + a big, rare event (CEO change, record
-deal/IPO, huge launch, ban, crash, scandal, breakthrough) that everyone is talking about, covered by 5+ outlets?
-Normal launches, deals, reviews, stock moves = NOT major.
-Return JSON: {{"major": true/false, "title": "...", "summary": "2 sentences", "outlets": ["distinct outlets"],
-"outlet_count": N, "urls": ["2-4 exact URLs from the list"], "why": "1 sentence"}}
-HEADLINES: {json.dumps(items[:150], ensure_ascii=False)}"""
-    try:
-        story = call_gemini(prompt)
+        data = yt_get("channels", {"part": "id", "forHandle": "@" + handle})
+        return (data.get("items") or [{}])[0].get("id", "")
     except Exception as exc:
-        log(f"[MAJOR WARN] {exc}")
-        return None
-    count = int(story.get("outlet_count") or len(story.get("outlets", [])))
-    if story.get("major") and count >= MAJOR_MIN_SOURCES:
-        valid = {it["url"] for it in items}
-        story["urls"] = [u for u in story.get("urls", []) if u in valid]
-        story["outlet_count"] = count
-        log(f"[MAJOR] {story.get('title')} ({count} outlets)")
-        return story
-    log("[MAJOR] no major highlight today; innovation story stays")
-    return None
+        log(f"[YT WARN] cannot resolve {ref}: {exc}")
+        return ""
 
 
-def find_innovation_story(recent_titles: list[str]) -> dict[str, Any] | None:
-    """Unique tech/innovation story that helps humanity (India first). Falls back to the latest AI update."""
-    for mode in ("innovation", "ai_update"):
-        if mode == "innovation":
-            ask = f"""{TECH_STORY_RULES}
-Use Google Search (news, YouTube, Instagram, X, blogs, research). Today is {NOW_IST:%d %B %Y}.
-Find the ONE best such story that surfaced or got attention in the last 7 days (newer is better).
-Prefer an Indian story; a world story is fine if it is truly unique and moving."""
-        else:
-            ask = f"""Use Google Search. Today is {NOW_IST:%d %B %Y}.
-Find the ONE most talked-about NEW AI update of the last 48 hours that normal Indians would care about
-(a new AI video/image model, a new AI tool anyone can use, a big model release), with what it can do."""
-        prompt = f"""{ask}
-Do NOT pick any of these recently used topics: {recent_titles[:40]}
-Reply with ONLY a JSON object:
-{{"title": "short headline", "summary": "3 sentences: who, what they built/did, why it matters",
-"who": "person/team/company", "country": "...", "is_india": true/false, "tech_share": "tech/AI/engineering or other",
-"urls": ["2-4 real source URLs (article, official page, video)"], "why_people_connect": "1 sentence"}}"""
+def creator_channels(creds) -> dict[str, str]:
+    chans = dict(YT_CREATORS)
+    try:
+        sheets = build("sheets", "v4", credentials=creds).spreadsheets()
+        vals = sheets.values().get(spreadsheetId=GOOGLE_SHEET_ID, range=f"'{GOOGLE_YT_CREATORS_TAB}'!A1:A100").execute()
+        for row in vals.get("values", []):
+            if row and row[0].strip() and "channel" not in row[0].lower()[:8]:
+                cid = resolve_channel(row[0])
+                if cid:
+                    chans.setdefault(cid, row[0].strip())
+    except Exception as exc:
+        log(f"[YT] no '{GOOGLE_YT_CREATORS_TAB}' tab ({str(exc)[:60]}); using the built-in creators")
+    return chans
+
+
+def discover_channels() -> dict[str, str]:
+    """Search YouTube every day for big AI / tech creators who posted in the last 3 days."""
+    after = (NOW_UTC - timedelta(hours=YT_LOOKBACK_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    found: dict[str, str] = {}
+    for q in YT_DISCOVERY_QUERIES:
         try:
-            story = json_from_text(call_gemini(prompt, want_json=False, search=True))
+            data = yt_get("search", {"part": "snippet", "type": "video", "order": "viewCount", "maxResults": 25,
+                                     "publishedAfter": after, "q": q, "relevanceLanguage": "en",
+                                     "videoDuration": "medium"})
+            for it in data.get("items", []):
+                found[it["snippet"]["channelId"]] = it["snippet"]["channelTitle"]
         except Exception as exc:
-            log(f"[STORY WARN] {mode}: {exc}")
-            story = {}
-        if story.get("title"):
-            story["mode"] = mode
-            log(f"[STORY] {mode}: {story['title']}")
-            return story
-    return None
+            log(f"[YT SEARCH WARN] {q}: {exc}")
+            if "quota" in str(exc).lower():
+                break
+    if not found:
+        return {}
+    big: dict[str, str] = {}
+    ids = list(found)
+    for i in range(0, len(ids), 50):
+        data = yt_get("channels", {"part": "statistics", "id": ",".join(ids[i:i + 50])})
+        for it in data.get("items", []):
+            if int(it.get("statistics", {}).get("subscriberCount", 0)) >= YT_DISCOVERY_MIN_SUBS:
+                big[it["id"]] = found[it["id"]]
+    log(f"[YT] daily search found {len(found)} channels, {len(big)} with {YT_DISCOVERY_MIN_SUBS:,}+ subs")
+    return big
 
 
-def run_tech_story(items: list[dict[str, Any]], recent_titles: list[str]) -> tuple[dict[str, Any] | None, str]:
-    major = find_major_news(items)
-    if major:
-        major["mode"] = "major"
-        return major, f"MAJOR NEWS replaces the innovation story ({major['outlet_count']} outlets): {major.get('why', '')}"
-    story = find_innovation_story(recent_titles)
-    if not story:
-        return None, "No innovation story or AI update found"
-    if story["mode"] == "innovation":
-        return story, f"Innovation story ({'India' if story.get('is_india') else story.get('country', 'world')}): {story.get('why_people_connect', '')}"
-    return story, "No innovation story found -> latest AI update"
-
-
-def run_ai_boom(avoid_title: str) -> tuple[dict[str, Any] | None, str]:
-    """Script 3: the AI / innovation story that is BOOMING: most outlets + huge public reaction."""
-    last: dict[str, Any] | None = None
-    for hours in (24, 48):
-        items = collect_news(hours)
-        log(f"[AI BOOM] {hours}h window: {len(items)} headlines")
-        if not items:
+def channel_feed(cid: str) -> list[dict[str, Any]]:
+    """Last 15 uploads of a channel from YouTube's free RSS (views included, no API quota)."""
+    p = feedparser.parse(f"https://www.youtube.com/feeds/videos.xml?channel_id={cid}", agent=UA)
+    out = []
+    for e in p.entries:
+        vid = e.get("yt_videoid") or ""
+        if not vid:
             continue
-        prompt = f"""You are the news editor for Dhairyam.tech (Telugu, India-first tech page).
-Find the AI (or very big new innovation) story that is BOOMING right now: the most distinct outlets writing
-about it, plus massive public reaction (Hacker News points/comments, social buzz). Group headlines about the
-SAME story and count distinct outlets. Skip deals, reviews, listicles, small app updates, stock noise.
-Do NOT pick this story (already used today): "{avoid_title}".
-Return JSON: {{"title": "...", "summary": "2 sentences", "outlets": ["distinct outlet names"], "outlet_count": N,
-"urls": ["2-4 exact URLs from the list"], "why_booming": "1 sentence: why people are reacting"}}
-HEADLINES (last {hours} h): {json.dumps(items[:150], ensure_ascii=False)}"""
-        try:
-            story = call_gemini(prompt)
-        except Exception as exc:
-            log(f"[AI BOOM WARN] {exc}")
-            continue
-        count = int(story.get("outlet_count") or len(story.get("outlets", [])))
-        valid = {it["url"] for it in items}
-        story["urls"] = [u for u in story.get("urls", []) if u in valid] or [items[0]["url"]]
-        story["outlet_count"] = count
-        if count >= NEWS_MIN_SOURCES:
-            return story, f"{hours}h window, {count} outlets: {story.get('why_booming', '')}"
-        last = story
-    if last:
-        return last, f"48h best available ({last.get('outlet_count')} outlets, below {NEWS_MIN_SOURCES})"
-    return None, "No AI news found"
+        stats = e.get("media_statistics") or {}
+        out.append({"id": vid, "channel_id": cid, "channel": (e.get("author") or "").strip(),
+                    "title": (e.get("title") or "").strip(), "description": (e.get("summary") or "")[:500],
+                    "published": entry_time(e), "views": int(stats.get("views") or 0),
+                    "url": f"https://www.youtube.com/watch?v={vid}"})
+    return out
 
 
-# =============================================================================
-# 2. YOUTUBE: TOP EDUCATION + TECH VIDEOS WORKING IN INDIA (24 h -> 48 h)
-# =============================================================================
-YT_CATEGORIES = {"27": "Education", "28": "Science & Technology"}
-YT_INDIA_QUERIES = ["explained", "facts", "history", "geopolitics", "science", "current affairs",
-                    "telugu explained", "tech explained"]
-
-
-def fetch_videos(video_ids: list[str]) -> dict[str, dict[str, Any]]:
+def video_details(ids: list[str]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
-    for i in range(0, len(video_ids), 50):
-        data = yt_get("videos", {"part": "snippet,statistics,contentDetails,liveStreamingDetails",
-                                 "id": ",".join(video_ids[i:i + 50])})
-        for item in data.get("items", []):
-            sn, st = item.get("snippet", {}), item.get("statistics", {})
-            out[item["id"]] = {
-                "id": item["id"],
-                "title": sn.get("title", ""),
-                "description": (sn.get("description") or "")[:400],
-                "channel": sn.get("channelTitle", ""),
-                "channel_id": sn.get("channelId", ""),
-                "published": parse_dt(sn.get("publishedAt")),
-                "views": int(st.get("viewCount", 0)),
+    for i in range(0, len(ids), 50):
+        data = yt_get("videos", {"part": "contentDetails,statistics,paidProductPlacementDetails,snippet",
+                                 "id": ",".join(ids[i:i + 50])})
+        for it in data.get("items", []):
+            st = it.get("statistics", {})
+            out[it["id"]] = {
+                "duration_sec": parse_iso8601_duration(it.get("contentDetails", {}).get("duration", "")),
+                "views": int(st.get("viewCount", 0)), "likes": int(st.get("likeCount", 0)),
                 "comments": int(st.get("commentCount", 0)),
-                "likes": int(st.get("likeCount", 0)),
-                "duration_sec": parse_iso8601_duration(item.get("contentDetails", {}).get("duration", "")),
-                "is_live": sn.get("liveBroadcastContent") != "none" or "liveStreamingDetails" in item,
-                "url": f"https://www.youtube.com/watch?v={item['id']}",
+                "paid_flag": bool((it.get("paidProductPlacementDetails") or {}).get("hasPaidProductPlacement")),
+                "is_live": (it.get("snippet", {}).get("liveBroadcastContent") or "none") != "none",
+                "description": (it.get("snippet", {}).get("description") or "")[:600],
             }
     return out
 
 
-CHANNEL_COUNTRY: dict[str, str] = {}
-
-
-def fetch_subscribers(channel_ids: list[str]) -> dict[str, int]:
-    subs: dict[str, int] = {}
-    ids = list(dict.fromkeys(c for c in channel_ids if c))
-    for i in range(0, len(ids), 50):
-        data = yt_get("channels", {"part": "statistics,snippet", "id": ",".join(ids[i:i + 50])})
-        for item in data.get("items", []):
-            st = item.get("statistics", {})
-            subs[item["id"]] = -1 if st.get("hiddenSubscriberCount") else int(st.get("subscriberCount", 0))
-            CHANNEL_COUNTRY[item["id"]] = (item.get("snippet", {}).get("country") or "").upper()
-    return subs
-
-
-INDIC_SCRIPT = re.compile(r"[ऀ-෿]")   # Devanagari, Bengali, Telugu, Tamil, Kannada, Malayalam...
-PROMO = re.compile(r"(?i)(promo code|black friday|sponsored|discount|% off|use code|giveaway|unboxing|shop now)")
-
-
-def recent_viewer_comments(video_id: str, creator_id: str, hours: int = 3) -> int:
-    try:
-        data = yt_get("commentThreads", {"part": "snippet", "videoId": video_id, "order": "time", "maxResults": 100})
-    except Exception:
-        return 0
-    cutoff = NOW_UTC - timedelta(hours=hours)
-    n = 0
-    for item in data.get("items", []):
-        top = item["snippet"]["topLevelComment"]["snippet"]
-        if (top.get("authorChannelId") or {}).get("value") == creator_id:
-            continue
-        if (parse_dt(top.get("publishedAt")) or NOW_UTC) >= cutoff:
-            n += 1
-    return n
-
-
-def youtube_candidates(hours: int) -> list[dict[str, Any]]:
-    """Most-viewed India videos in Education / Science & Tech posted in the last `hours`."""
-    after = (NOW_UTC - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    base = {"part": "id", "type": "video", "order": "viewCount", "maxResults": 50,
-            "publishedAfter": after, "regionCode": "IN"}
-    calls = [{"videoCategoryId": c} for c in YT_CATEGORIES] + [{"q": q} for q in YT_INDIA_QUERIES]
-    ids: list[str] = []
-    for extra in calls:
+def collect_creator_videos(creds) -> tuple[list[dict[str, Any]], int]:
+    """All long videos from the last 3 days, each with a performance score vs its own channel."""
+    chans = creator_channels(creds)
+    for cid, name in (safe(discover_channels, default={}) or {}).items():
+        chans.setdefault(cid, name)
+    log(f"[YT] checking {len(chans)} creator channels")
+    feeds: dict[str, list[dict[str, Any]]] = {}
+    for cid in chans:
         try:
-            data = yt_get("search", {**base, **extra})
-            ids += [it["id"]["videoId"] for it in data.get("items", []) if it["id"].get("videoId")]
+            feeds[cid] = channel_feed(cid)
         except Exception as exc:
-            log(f"[YT SEARCH WARN] {extra}: {exc}")
-            if "quota" in str(exc).lower():
+            log(f"[YT WARN] feed {chans[cid]}: {exc}")
+    all_ids = [v["id"] for vids in feeds.values() for v in vids]
+    details = video_details(all_ids) if all_ids else {}
+    recent: list[dict[str, Any]] = []
+    for cid, vids in feeds.items():
+        long_vids = []
+        for v in vids:
+            d = details.get(v["id"])
+            if not d or d["is_live"] or d["duration_sec"] < YT_MIN_DURATION_SEC:
+                continue
+            v.update({k: d[k] for k in ("duration_sec", "likes", "comments", "paid_flag")})
+            v["views"] = max(v["views"], d["views"])
+            v["description"] = d["description"] or v["description"]
+            v["hours_live"] = round(hours_since(v["published"]), 1)
+            long_vids.append(v)
+        older = [v["views"] for v in long_vids if v["hours_live"] > YT_LOOKBACK_HOURS]
+        normal = statistics.median(older) if len(older) >= 3 else (statistics.median([v["views"] for v in long_vids]) if long_vids else 0)
+        posted = [v for v in long_vids if v["hours_live"] <= YT_LOOKBACK_HOURS]
+        if posted:
+            log(f"[YT] {chans[cid]}: {len(posted)} video(s) in last {YT_LOOKBACK_HOURS}h (normal {int(normal):,} views)")
+        for v in posted:
+            expected = max(normal * min(1.0, (v["hours_live"] / 48) ** 0.7), 1)
+            v["channel_normal"] = int(normal)
+            v["perf"] = round(v["views"] / expected, 2)
+            v["strong"] = v["perf"] >= YT_MIN_PERF and v["views"] >= YT_MIN_VIEWS
+            recent.append(v)
+    log(f"[YT] {len(recent)} videos in last {YT_LOOKBACK_HOURS}h, {sum(v['strong'] for v in recent)} doing very well")
+    return recent, len(chans)
+
+
+def pick_creator_topic(videos: list[dict[str, Any]], recent_titles: list[str]) -> list[dict[str, Any]]:
+    """Group videos by topic; the topic most creators talk about (with at least one strong video) wins."""
+    payload = [{"id": v["id"], "channel": v["channel"], "title": v["title"], "desc": v["description"][:200],
+                "views": v["views"], "perf": v["perf"], "strong": v["strong"], "hours": v["hours_live"]}
+               for v in videos]
+    prompt = f"""You are the news editor of Dhairyam.tech (Telugu tech page, India).
+These are videos posted in the last 3 days by top tech / AI YouTube creators. "perf" = views vs that channel's
+normal (1.0 = normal, 2.0 = double). Group videos about the SAME news topic (same product / company / event).
+Rules:
+- A topic must be real TECH / AI NEWS or a new launch/update people care about, not a generic tutorial,
+  not a pure product review, not a personal vlog, not an ad.
+- Count distinct creators per topic. More creators + higher perf = more booming.
+- Skip topics we already used recently: {recent_titles[:30]}
+Return JSON: {{"topics": [{{"topic": "short headline", "video_ids": ["..."], "creators": N,
+"why": "1 sentence: why it is booming"}}]}} sorted best first (max 5).
+VIDEOS: {json.dumps(payload, ensure_ascii=False)}"""
+    data = call_gemini(prompt, models=GOOD_MODELS)
+    byid = {v["id"]: v for v in videos}
+    topics = []
+    for t in data.get("topics", []):
+        vids = [byid[i] for i in t.get("video_ids", []) if i in byid]
+        if not any(v["strong"] for v in vids):
+            continue
+        t["videos"] = sorted(vids, key=lambda v: (v["strong"], v["perf"]), reverse=True)
+        t["creators"] = len({v["channel_id"] for v in vids})
+        t["score"] = t["creators"] * 2 + sum(v["perf"] for v in vids if v["strong"])
+        topics.append(t)
+    topics.sort(key=lambda t: t["score"], reverse=True)
+    for t in topics:
+        log(f"[TOPIC] {t['topic']} | {t['creators']} creators | score {t['score']:.1f}")
+    return topics
+
+
+def watch_video(v: dict[str, Any]) -> dict[str, Any]:
+    """Gemini watches the YouTube video: transcript points + is the whole video a paid promotion?"""
+    prompt = f"""Watch this YouTube video ("{v['title']}" by {v['channel']}). Return JSON only:
+{{"entire_video_is_paid_promotion": true/false  (true ONLY if the whole video exists to promote a sponsor's
+  product/service; a normal news video with a short sponsor segment = false),
+"sponsor_segment": "what the sponsor segment promoted, or empty",
+"news_topic": "the main tech news / topic of the video",
+"why_they_cover_it": "1-2 sentences: what is happening and why this creator is talking about it",
+"main_points": ["8-12 key points they say, in order, with every exact name, number, date, price, %"],
+"key_quotes_or_claims": ["claims that should be fact-checked"],
+"transcript_summary": "a 150-250 word summary of everything said (skip the sponsor segment)"}}"""
+    parts = types.Content(parts=[
+        types.Part(file_data=types.FileData(file_uri=v["url"]), video_metadata=types.VideoMetadata(fps=0.2)),
+        types.Part(text=prompt)])
+    return call_gemini(parts, models=GOOD_MODELS,
+                       extra_config={"media_resolution": types.MediaResolution.MEDIA_RESOLUTION_LOW})
+
+
+def verify_on_blogs(topic: str, points: list[str]) -> tuple[dict[str, Any], list[str]]:
+    """Google Search: do big tech news sites / official blogs confirm the topic and these points?"""
+    prompt = f"""Use Google Search. Today is {NOW_IST:%d %B %Y}.
+TOPIC: {topic}
+POINTS SAID BY YOUTUBE CREATORS: {json.dumps(points[:14], ensure_ascii=False)}
+Check big tech news sites and official company blogs (TechCrunch, The Verge, Ars Technica, Wired, Engadget,
+CNBC, Reuters, Bloomberg, official blogs like openai.com, blog.google, anthropic.com, nvidia.com ...).
+Reply with ONLY a JSON object:
+{{"confirmed": true/false, "sites_covering": ["site names that wrote about it"],
+"booming": "1 sentence: how big the story is on those sites",
+"confirmed_points": ["points confirmed by the sites, with exact numbers/names/dates"],
+"wrong_or_unconfirmed": ["points that are wrong or only claims"],
+"extra_facts": ["2-4 important facts the creators did not say"],
+"india_angle": "why it matters for Indians (money in rupees, apps, jobs) or empty"}}"""
+    for model_name in GOOD_MODELS:
+        try:
+            resp = gemini_client.models.generate_content(model=model_name, contents=prompt,
+                                                         config={"tools": [{"google_search": {}}]})
+            data = json_from_text(resp.text or "")
+            sources: list[str] = []
+            try:
+                for ch in (resp.candidates[0].grounding_metadata.grounding_chunks or []):
+                    if ch.web and ch.web.uri:
+                        sources.append(f"{ch.web.title or ''} {ch.web.uri}".strip())
+            except Exception:
+                pass
+            if data:
+                log(f"[VERIFY] confirmed={data.get('confirmed')} sites={len(data.get('sites_covering', []))} "
+                    f"sources={len(sources)} ({model_name})")
+                return data, list(dict.fromkeys(sources))[:6]
+        except Exception as exc:
+            log(f"[VERIFY WARN] {model_name}: {str(exc)[:160]}")
+            time.sleep(3)
+    return {}, []
+
+
+def run_script1_research(creds, recent_titles: list[str]) -> tuple[dict[str, Any] | None, str]:
+    videos, n_chans = collect_creator_videos(creds)
+    if not videos:
+        return None, f"No creator posted a long video in the last {YT_LOOKBACK_HOURS} h ({n_chans} channels checked)"
+    topics = pick_creator_topic(videos, recent_titles)
+    if not topics:
+        return None, "No booming tech topic with a strong video in the last 3 days"
+    watched = 0
+    for t in topics[:3]:
+        good: list[dict[str, Any]] = []
+        for v in t["videos"]:
+            if watched >= YT_WATCH_MAX or len(good) >= 2:
                 break
-    ids = list(dict.fromkeys(ids))
-    videos = fetch_videos(ids)
+            watched += 1
+            try:
+                w = watch_video(v)
+            except Exception as exc:
+                log(f"[WATCH WARN] {v['title'][:50]}: {exc}")
+                continue
+            if w.get("entire_video_is_paid_promotion"):
+                log(f"[WATCH] SKIP paid promotion: {v['channel']} - {v['title'][:60]}")
+                v["skipped"] = "entire video is a paid promotion"
+                continue
+            v["watch"] = w
+            good.append(v)
+            log(f"[WATCH] {v['channel']}: {len(w.get('main_points', []))} points (sponsor: {w.get('sponsor_segment') or 'none'})")
+        if not good:
+            continue
+        points = [p for v in good for p in v["watch"].get("main_points", [])]
+        check, sources = verify_on_blogs(t["topic"], points)
+        if check and not check.get("confirmed") and t is not topics[-1] and watched < YT_WATCH_MAX:
+            log(f"[VERIFY] not confirmed by news sites, trying the next topic: {t['topic']}")
+            continue
+        t.update({"used_videos": good, "check": check, "sources": sources})
+        rule = (f"{t['creators']} creator(s) on this topic in last {YT_LOOKBACK_HOURS} h; best video "
+                f"{good[0]['views']:,} views = {good[0]['perf']}x its channel's normal; "
+                f"news sites: {', '.join(check.get('sites_covering', [])[:6]) or 'not confirmed'}")
+        return t, rule
+    return None, "Top topics were paid promotions or could not be watched"
+
+
+# =============================================================================
+# SCRIPT 2: STORY ON THE MOST TECH SITES -> COMMON POINTS -> SCRIPT
+# =============================================================================
+def collect_site_news(hours: int) -> list[dict[str, Any]]:
+    cutoff = NOW_UTC - timedelta(hours=hours)
+    items: list[dict[str, Any]] = []
+    live = 0
+    for site, url in NEWS_FEEDS:
+        try:
+            p = feedparser.parse(url, agent=UA)
+            n = 0
+            for e in p.entries[:60]:
+                pub = entry_time(e)
+                if not pub or pub < cutoff:
+                    continue
+                title, link = (e.get("title") or "").strip(), (e.get("link") or "").strip()
+                if title and link:
+                    items.append({"id": f"a{len(items)}", "site": site, "title": title, "url": link,
+                                  "summary": re.sub(r"<[^>]+>", " ", e.get("summary") or "")[:160].strip()})
+                    n += 1
+            live += n > 0
+        except Exception as exc:
+            log(f"[RSS WARN] {site}: {exc}")
+    log(f"[NEWS] {hours}h: {len(items)} articles from {live}/{len(NEWS_FEEDS)} sites")
+    return items
+
+
+def cluster_stories(items: list[dict[str, Any]], avoid: list[str]) -> list[dict[str, Any]]:
+    payload = [{"id": i["id"], "site": i["site"], "title": i["title"], "s": i["summary"][:100]} for i in items]
+    prompt = f"""You are the news editor of Dhairyam.tech (Telugu tech/AI page, India).
+Below are today's articles from {len(NEWS_FEEDS)} big tech news sites and official blogs.
+Group the articles that are about the SAME story (same event / launch / company news). Count DISTINCT sites
+per story. Skip deals/sales, reviews, how-tos, listicles, podcasts, stock noise.
+Do NOT pick these topics (already used): {json.dumps(avoid[:30], ensure_ascii=False)}
+Return JSON: {{"stories": [{{"story": "short headline", "article_ids": ["..."], "sites": N}}]}}
+sorted by number of distinct sites, best first, max 5.
+ARTICLES: {json.dumps(payload, ensure_ascii=False)}"""
+    data = call_gemini(prompt, models=GOOD_MODELS)
+    byid = {i["id"]: i for i in items}
     out = []
-    for v in videos.values():
-        v["hours_live"] = max(round(hours_since(v["published"]), 1), 0.5)
-        v["views_per_hour"] = int(v["views"] / v["hours_live"])
-        if v["is_live"] or v["duration_sec"] < YT_MIN_DURATION_SEC or v["hours_live"] > hours:
-            continue                      # long, finished videos from the window only
-        out.append(v)
-    subs = fetch_subscribers([v["channel_id"] for v in out])
-    for v in out:
-        v["subscribers"] = subs.get(v["channel_id"], -1)
-        v["outlier"] = round(v["views"] / v["subscribers"], 2) if v["subscribers"] > 0 else 0
-    # India only: Indian channel, or title in an Indian script; never ads/promos.
-    india = [v for v in out
-             if (CHANNEL_COUNTRY.get(v["channel_id"]) == "IN" or INDIC_SCRIPT.search(v["title"]))
-             and not PROMO.search(v["title"] + " " + v["description"][:200])]
-    log(f"[YT] {hours}h: {len(ids)} found -> {len(out)} long videos -> {len(india)} Indian, no promos")
-    out = india
+    for s in data.get("stories", []):
+        arts = [byid[a] for a in s.get("article_ids", []) if a in byid]
+        s["articles"] = arts
+        s["sites"] = len({a["site"] for a in arts})
+        if arts:
+            out.append(s)
+    out.sort(key=lambda s: s["sites"], reverse=True)
+    for s in out:
+        log(f"[STORY] {s['story']} | {s['sites']} sites")
     return out
 
 
-def run_youtube_waterfall() -> tuple[list[dict[str, Any]], str]:
-    for hours in (24, 48):
-        cands = sorted(youtube_candidates(hours), key=lambda v: v["views"], reverse=True)[:60]
-        screen = niche_filter(cands, "title", "YouTube videos (India)", YT_NICHE)
-        fits = []
-        for v in cands:
-            s = screen.get(v["id"], {})
-            if s.get("fit"):
-                v["topic"], v["fit_reason"] = s.get("topic", ""), s.get("reason", "")
-                fits.append(v)
-        strong = [v for v in fits if v["views"] >= YT_MIN_VIEWS]
-        if strong:
-            strong.sort(key=lambda v: (v["views_per_hour"], v["views"]), reverse=True)
-            return strong[:3], f"{hours}h India top education/tech: {YT_MIN_VIEWS:,}+ views, ranked by views/hour"
-        if fits and hours == 48:
-            fits.sort(key=lambda v: v["views_per_hour"], reverse=True)
-            return fits[:3], f"RELAXED 48h: no education video hit {YT_MIN_VIEWS:,} views; fastest shown"
-    return [], "No India education video found"
-
-
-def recheck_youtube(videos: list[dict[str, Any]]) -> None:
-    if not videos:
-        return
-    fresh = fetch_videos([v["id"] for v in videos])
-    for v in videos:
-        f = fresh.get(v["id"])
-        if f:
-            v["view_gain"] = f["views"] - v["views"]
-            v["comment_gain"] = f["comments"] - v["comments"]
-            v["views_after"] = f["views"]
-
-
-# =============================================================================
-# 3. INSTAGRAM: REELS TAB, REEL BY REEL (no hashtags)
-# =============================================================================
-def apify_run(actor: str, payload: dict[str, Any], max_items: int) -> list[dict[str, Any]]:
-    """Run an Apify actor with a hard cap on paid results (daily budget guard)."""
-    global _apify_used
-    max_items = min(max_items, APIFY_MAX_RESULTS_PER_DAY - _apify_used)
-    if max_items <= 0:
-        log(f"[APIFY] daily budget of {APIFY_MAX_RESULTS_PER_DAY} results reached; skipping {actor}")
-        return []
+def article_text(url: str) -> str:
+    """Download an article and keep its paragraph text (good enough for news pages)."""
     try:
-        r = requests.post(
-            f"https://api.apify.com/v2/acts/{actor}/run-sync-get-dataset-items",
-            params={"token": APIFY_API_TOKEN, "maxItems": max_items, "maxTotalChargeUsd": round(max_items * 0.003, 2)},
-            json=payload, timeout=300)
-        if r.status_code in (200, 201) and isinstance(r.json(), list):
-            items = r.json()[:max_items]
-            _apify_used += len(items)
-            log(f"[APIFY] {actor}: {len(items)} results (used {_apify_used}/{APIFY_MAX_RESULTS_PER_DAY} today)")
-            return items
-        log(f"[APIFY WARN] {actor}: HTTP {r.status_code} {r.text[:200]}")
-    except Exception as exc:
-        log(f"[APIFY WARN] {actor}: {exc}")
-    return []
-
-
-def reel_record(item: dict[str, Any]) -> dict[str, Any] | None:
-    code = item.get("shortCode") or ""
-    url = item.get("url") or (f"https://www.instagram.com/reel/{code}/" if code else "")
-    if not url:
-        return None
-    if item.get("type") not in (None, "Video") and not item.get("videoUrl") and item.get("productType") != "clips":
-        return None
-    likes = int(item.get("likesCount") or 0)
-    return {
-        "id": code or url,
-        "url": url,
-        "owner": item.get("ownerUsername", ""),
-        "caption": (item.get("caption") or "").replace("\n", " ")[:300],
-        "likes": max(likes, 0),
-        "plays": int(item.get("videoPlayCount") or item.get("videoViewCount") or 0),
-        "comments": int(item.get("commentsCount") or 0),
-        "published": parse_dt(item.get("timestamp")),
-        "video_url": item.get("videoUrl") or "",
-    }
-
-
-def creator_pool(creds) -> list[str]:
-    """Reels tabs to go through: defaults + Sheet tab 'Creators' (column A) + IG_EXTRA_HANDLES."""
-    handles = list(IG_CREATORS)
-    handles += [h.strip() for h in (os.getenv("IG_EXTRA_HANDLES") or "").split(",") if h.strip()]
-    try:
-        sheets = build("sheets", "v4", credentials=creds).spreadsheets()
-        vals = sheets.values().get(spreadsheetId=GOOGLE_SHEET_ID, range=f"'{GOOGLE_CREATORS_TAB}'!A1:A200").execute()
-        handles += [row[0] for row in vals.get("values", []) if row and row[0].strip()]
-    except Exception as exc:
-        log(f"[IG] no '{GOOGLE_CREATORS_TAB}' tab read ({str(exc)[:80]}); using default creators")
-    clean = [re.sub(r"^.*instagram\.com/|[/@\s]", "", h).lower() for h in handles]
-    return [h for h in dict.fromkeys(clean) if h and h != "handle"]
-
-
-def recent_comment_count(reel_url: str, hours: int) -> tuple[int, int]:
-    """Open the comment section: how many comments came in the last `hours`? Returns (recent, checked)."""
-    raw = apify_run("apify~instagram-comment-scraper",
-                    {"directUrls": [reel_url], "resultsLimit": IG_COMMENTS_PER_CHECK}, IG_COMMENTS_PER_CHECK)
-    cutoff = NOW_UTC - timedelta(hours=hours)
-    oldest = datetime.min.replace(tzinfo=timezone.utc)
-    recent = sum(1 for c in raw if (parse_dt(c.get("timestamp")) or oldest) >= cutoff)
-    return recent, len(raw)
-
-
-def transcribe_reel(video_url: str) -> str:
-    """Pull the spoken script of a reel: download the video and let Gemini transcribe it."""
-    if not video_url:
+        r = requests.get(url, timeout=20, headers={"User-Agent": UA}, allow_redirects=True)
+        if r.status_code != 200:
+            return ""
+        html = re.sub(r"(?is)<(script|style|noscript|svg|nav|footer|header|aside)[^>]*>.*?</\1>", " ", r.text)
+        paras = [unescape(re.sub(r"<[^>]+>", "", p)).strip() for p in re.findall(r"(?is)<p[^>]*>(.*?)</p>", html)]
+        text = "\n".join(p for p in paras if len(p) > 60)
+        return text[:6000]
+    except Exception:
         return ""
-    path = os.path.join(os.getenv("RUNNER_TEMP") or "/tmp", "reel.mp4")
-    try:
-        r = requests.get(video_url, timeout=90, headers={"User-Agent": "Mozilla/5.0"})
-        r.raise_for_status()
-        with open(path, "wb") as f:
-            f.write(r.content)
-        up = gemini_client.files.upload(file=path)
-        for _ in range(30):
-            if getattr(up.state, "name", str(up.state)) == "ACTIVE":
-                break
-            time.sleep(3)
-            up = gemini_client.files.get(name=up.name)
-        prompt = ("Transcribe every spoken word of this reel exactly, in the language spoken (Telugu/Hindi in "
-                  "English letters is fine). Then add one line 'ON-SCREEN TEXT:' with the main text shown. No commentary.")
-        for model_name in [m for m in GEMINI_MODELS if "lite" not in m] or GEMINI_MODELS:
-            try:
-                resp = gemini_client.models.generate_content(model=model_name, contents=[up, prompt])
-                text = (resp.text or "").strip()
-                if len(text) > 40:
-                    log(f"[IG] transcript pulled ({len(text)} chars, {model_name})")
-                    return text
-            except Exception as exc:
-                log(f"[TRANSCRIPT WARN] {model_name}: {str(exc)[:120]}")
-    except Exception as exc:
-        log(f"[TRANSCRIPT WARN] {exc}")
-    return ""
 
 
-def run_instagram_reels_tab(creds) -> tuple[list[dict[str, Any]], str]:
-    """Go through the reels tabs reel by reel (newest first), like scrolling:
-    30K+ likes -> open comments -> 5+ comments in the last 2 h -> add. Stop at 3. 100K+ likes -> pull script."""
-    handles = creator_pool(creds)
-    log(f"[IG] reels tabs to scroll: {len(handles)} creators")
-    raw = apify_run("apify~instagram-reel-scraper",
-                    {"username": handles, "resultsLimit": IG_REELS_PER_CREATOR},
-                    len(handles) * IG_REELS_PER_CREATOR)
-    returned = {(it.get("ownerUsername") or "").lower() for it in raw}
-    empty = [h for h in handles if h not in returned]
-    if empty and raw:
-        log(f"[IG] no reels returned for: {empty} (wrong handle, private, or budget cap)")
-    reels: dict[str, dict[str, Any]] = {}
-    for item in raw:
-        rec = reel_record(item)
-        if rec and rec["published"] and hours_since(rec["published"]) <= IG_MAX_AGE_HOURS:
-            reels[rec["id"]] = rec
-    feed = sorted(reels.values(), key=lambda r: r["published"], reverse=True)   # newest first = scroll order
-    for r in feed:
-        r["hours_live"] = round(hours_since(r["published"]), 1)
-        r["likes_per_hour"] = int(r["likes"] / max(r["hours_live"], 0.5))
-    big = [r for r in feed if r["likes"] >= IG_LIKES_MIN]
-    log(f"[IG] {len(raw)} reels scrolled, {len(feed)} from last {IG_MAX_AGE_HOURS}h, "
-        f"{len(big)} with {IG_LIKES_MIN:,}+ likes")
+def common_points(story: dict[str, Any]) -> dict[str, Any]:
+    """Read every article, keep only the points that are COMMON across them, turn them into keywords."""
+    one_per_site: dict[str, dict[str, Any]] = {}
+    for a in story["articles"]:
+        one_per_site.setdefault(a["site"], a)
+    texts = []
+    for a in list(one_per_site.values())[:ARTICLES_TO_READ]:
+        t = article_text(a["url"])
+        a["read"] = bool(t)
+        texts.append({"site": a["site"], "title": a["title"], "text": t or a["summary"]})
+    log(f"[NEWS] read {sum(1 for x in texts if len(x['text']) > 300)}/{len(texts)} full articles")
+    prompt = f"""These are {len(texts)} articles from different tech sites about the same story: "{story['story']}".
+1. For each article list its main points.
+2. Keep the COMMON points: facts stated in 2 or more articles (exact names, numbers, dates, prices, %).
+3. Turn the common points into 6-10 keywords / key phrases.
+Return JSON: {{"headline": "...", "common_points": [{{"point": "...", "sites": ["..."]}}],
+"keywords": ["..."], "only_one_site": ["important points only one site said"], "india_angle": "or empty"}}
+ARTICLES: {json.dumps(texts, ensure_ascii=False)}"""
+    return call_gemini(prompt, models=GOOD_MODELS)
 
-    screen = niche_filter(big, "caption", "Instagram reels", IG_NICHE)
-    picked: list[dict[str, Any]] = []
-    backup: list[dict[str, Any]] = []
-    checks = 0
-    for r in big:                                    # one by one, in scroll order
-        s = screen.get(r["id"], {})
-        if not s.get("fit"):
-            log(f"[IG] skip (not talking-head/educational): @{r['owner']} {r['caption'][:50]}")
+
+def run_script2_research(avoid: list[str]) -> tuple[dict[str, Any] | None, str]:
+    best: dict[str, Any] | None = None
+    for hours in (24, 48):
+        items = collect_site_news(hours)
+        if not items:
             continue
-        r["topic"], r["fit_reason"] = s.get("topic", ""), s.get("reason", "")
-        if checks >= IG_MAX_COMMENT_CHECKS:
-            backup.append(r)
-            continue
-        checks += 1
-        r["recent_comments"], r["comments_checked"] = recent_comment_count(r["url"], IG_COMMENT_HOURS)
-        log(f"[IG] @{r['owner']} {r['likes']:,} likes, {r['recent_comments']}/{r['comments_checked']} "
-            f"comments in last {IG_COMMENT_HOURS}h")
-        if r["recent_comments"] >= IG_RECENT_COMMENTS_MIN:
-            picked.append(r)
-            if len(picked) >= IG_WANTED:
-                break
-        else:
-            backup.append(r)
-    rule = (f"Reels tab, {IG_LIKES_MIN:,}+ likes, {IG_RECENT_COMMENTS_MIN}+ comments in last "
-            f"{IG_COMMENT_HOURS}h, talking-head/educational")
-    if len(picked) < IG_WANTED:                      # fill the 3 rows with the best 30K+ reels left
-        backup.sort(key=lambda r: (r.get("recent_comments") or 0, r["likes_per_hour"]), reverse=True)
-        extra = backup[:IG_WANTED - len(picked)]
-        for r in extra:
-            r["note"] = "30K+ likes, comments not fresh"
-        if extra:
-            rule += f"; {len(picked)} passed fully, {len(extra)} filled from other 30K+ reels"
-        picked += extra
-    if not picked:
-        return [], f"No talking-head/educational reel with {IG_LIKES_MIN:,}+ likes in the reels tabs"
-    picked.sort(key=lambda r: ("note" not in r, r["likes"]), reverse=True)
-    for r in picked:
-        if r["likes"] >= IG_SCRIPT_LIKES:
-            r["transcript"] = transcribe_reel(r["video_url"])
-    return picked, rule
+        stories = cluster_stories(items, avoid)
+        if stories and (not best or stories[0]["sites"] > best["sites"]):
+            best = stories[0]
+            best["hours"] = hours
+        if best and best["sites"] >= NEWS_MIN_SITES:
+            break
+    if not best:
+        return None, "No story found on the news sites"
+    best["common"] = common_points(best)
+    size = "HUGE" if best["sites"] >= NEWS_HUGE_SITES else ("booming" if best["sites"] >= NEWS_MIN_SITES else
+                                                            f"below {NEWS_MIN_SITES} sites, best available")
+    rule = (f"{best['sites']} different sites in last {best['hours']} h ({size}): "
+            f"{', '.join(sorted({a['site'] for a in best['articles']}))}")
+    return best, rule
 
 
 # =============================================================================
-# 4. SCRIPTS: research the topic, then write OUR version (never copy, never "according to X")
+# SCRIPT WRITING (Tenglish, Dhairyam.tech)
 # =============================================================================
-STYLE = """DHAIRYAM SCRIPT STYLE (Tenglish = Telugu written in English letters, natural spoken Telugu).
-Write it exactly like the EXAMPLE below: same flow, same energy, same line breaks.
-
-STRUCTURE:
-1. Line 1 = HOOK TITLE: shock question + the biggest number. e.g. "FIFA Hack aindhaa? 12 GB sensitive data leak!"
-2. What happened: 2-3 lines with EXACT names, numbers, dates (who did it, what, how much).
-3. Twist line starting "Kani ikkada shock ayye vishayam enti ante —" with the most surprising fact.
-4. 1 line on the official response / real scale.
-5. "Deeni nunchi manam nerchukovalsindi enti?" then a NUMBERED list 1. 2. 3. of points the original
-   post did NOT say: a related recent case, how it works, and the India angle (our apps, jobs, money, safety).
-6. One practical tip for the viewer + "follow avvandi" + ask for their opinion in comments.
-- 900-1,500 characters. Short paragraphs separated by line breaks. Tech words stay in English.
-
-HARD RULES:
-- NEVER write "according to <channel/creator/outlet>", "ee video lo", "CNN cheppindi", "prakaram",
-  or name the creator/channel/page we got the idea from. State facts directly; we are the source.
-- NEVER copy sentences from the original post. Use it only for the TOPIC.
-- Use ONLY facts from the research. Every number/name must come from it. No vague filler like
-  "entho data" or "chala mandi" when the research has the real number.
-- No greeting ("Hello Dhairyam Tech family" etc.) before the hook."""
-
-STYLE_EXAMPLE = """FIFA Hack aindhaa? 12 GB sensitive data leak!
-World's biggest football body FIFA paina oka pedda cyberattack jarigindi ani official ga confirm chesaru! Handsome Boy Hacking Club ane hacking group, FIFA nunchi 12 GB internal files steal chesamu ani claim chestondi. Indulo identity documents, financial records, mariyu executive info unnayi.
-Kani ikkada shock ayye vishayam enti ante — hackers FIFA systems ni break cheyaledu, FIFA staff laaga natinchi (impersonation) internal files access chesaru!
-Idi millions of fans data kaakapoyina, limited personal & business info leak ayyindi ani FIFA cheppindi.
-Deeni nunchi manam nerchukovalsindi enti?
-
-1. FIFA lanti global giant ke social engineering attacks nunchi tappinchukovadam kashtam aindi.
-2. Recent ga Spain lo LaLiga fans data kuda hack ayyindi — ante sports bodies ippudu hackers main target!
-3. India lo kuda manam use chese sports & ticketing apps lo mana data entha safe? Strong cybersecurity audits mariyu awareness chala avasaram.
-
-Mee passwords ni regular ga change cheyandi, unknown emails & links ni nammakandi! Ilanti genuine tech & cyber updates kosam follow avvandi, and mee opinion kinda comments lo cheppandi!"""
-
-
-TECH_STYLE = """VARUN MAYYA TECH-REEL STYLE, in Tenglish (Telugu written in English letters, tech words in English).
+TECH_STYLE = """DHAIRYAM.TECH TECH-REEL STYLE, in Tenglish (Telugu written in English letters, tech words in English),
+so a normal Telugu viewer understands every line.
 - Newsroom tone, not drama: calm, confident, fast. Let the facts be the shock. No filler, no greeting.
 - Line 1 = the headline itself in 3-6 words, like breaking news ("Jensen Huang resign chesaru!").
 - Line 2 = one open loop ("Chivarlo inko pedda shock undi, miss avvakandi.").
 - ONE fact per short line (1-2 seconds each), so every line can carry a new visual. Exact numbers, dates, %.
-- Name the NEWS OUTLET in the line when a fact comes from it ("New York Times report prakaram,",
-  "Bloomberg report idi.") because its screenshot goes on screen. NEVER name a creator/YouTuber/Instagram page.
-- Chronology with a turn: what happened -> how it started -> the twist ("Ikkada asalu shock enti ante...")
-  -> the bigger picture (market, competition, geopolitics).
+- Name the NEWS SITE / official blog in the line when a fact comes from it ("The Verge report prakaram,",
+  "Google official blog lo cheppindi.") because its screenshot goes on screen.
+  NEVER name a YouTuber / creator / channel / Instagram page, never "ee video lo".
+- Chronology with a turn: what happened -> how it works / how it started -> the twist ("Ikkada asalu shock enti
+  ante...") -> the bigger picture (market, competition, jobs).
 - One everyday analogy ("Simple ga cheppali ante, ..."), one honesty line if anything is only a claim
   ("Kani jagrtha ga vinandi. Ivi claims matrame."), one tight India line ("Mana India ki enduku important ante?")
   with money in rupees.
 - End: one debate question + "Comment lo cheppandi." + "Daily tech news kosam Dhairyam.tech ni follow avvandi."
-- 800-1,250 characters. Never copy any creator's wording."""
-
-STORY_EXTRA = """FOR THIS INNOVATION / HUMAN STORY (overrides line 1 and the ending above):
-- Line 1 = BIG-CLAIM HOOK with a number and a person, the way @dhairyam.tech's best reels open:
-  "13-year-old chesindi billionaires kuda cheyaleni pani!", "Indian doctor 20,000 km dooram nunchi heart surgery!",
-  "Rs5 crore Indian robot, Rs20 crore foreign robot ni beat chesindi!".
-- Tell it as a human story: who they are -> the problem people faced -> what they built and HOW it works
-  (one simple analogy) -> the proof (numbers, tests, awards) -> why it matters for India / humanity.
-- End with pride + a question, then "Comment lo cheppandi." + 'Ilanti stories kosam Dhairyam.tech ni follow avvandi'."""
-
+- Never copy any creator's or article's sentences: say it in our own words."""
 
 TECH_EXAMPLE = """Nvidia scandal lo China spy twist!
 Chivarlo Nvidia ki inko pedda shock undi, miss avvakandi.
@@ -854,46 +705,8 @@ Ippudu question: Nvidia ni evaru lead cheyyali?
 Comment lo cheppandi.
 Daily tech news kosam Dhairyam.tech ni follow avvandi."""
 
-
-def research(topic_hint: str, ref_urls: list[str]) -> tuple[str, list[str]]:
-    """Google-Search-grounded research. Returns (facts text, real source links from grounding)."""
-    prompt = f"""Use Google Search to research this story (today is {NOW_IST.strftime('%d %b %Y')}).
-STORY: {topic_hint}
-Known links about it: {', '.join(ref_urls[:3]) or 'none'}
-
-Give hard facts only, as bullet points:
-- WHO exactly (company, group, person names), WHAT happened, WHEN, and every NUMBER (GB, users, $, %, dates)
-- HOW it happened (the method / the twist most people miss)
-- Official response and real scale
-- 1-2 similar RECENT cases (with names and dates)
-- Why it matters for India / Indian users (apps, jobs, money, safety)
-- 3 surprising facts
-If something is not confirmed, say "unconfirmed"."""
-    last_err: Exception | None = None
-    models = [m for m in GEMINI_MODELS if "lite" not in m] or GEMINI_MODELS  # lite models research badly
-    for model_name in models:
-        try:
-            resp = gemini_client.models.generate_content(
-                model=model_name, contents=prompt, config={"tools": [{"google_search": {}}]})
-            text = (resp.text or "").strip()
-            sources: list[str] = []
-            try:
-                gm = resp.candidates[0].grounding_metadata
-                for ch in (gm.grounding_chunks or []):
-                    if ch.web and ch.web.uri:
-                        sources.append(f"{ch.web.title or ''} {ch.web.uri}".strip())
-            except Exception:
-                pass
-            if len(text) > 400:
-                log(f"[RESEARCH] {model_name}: {len(text)} chars, {len(sources)} sources")
-                return text, list(dict.fromkeys(sources))[:5]
-            log(f"[RESEARCH WARN] {model_name} returned only {len(text)} chars")
-        except Exception as exc:
-            last_err = exc
-            log(f"[RESEARCH WARN] {model_name}: {str(exc)[:160]}")
-            time.sleep(3)
-    log(f"[RESEARCH FAIL] {last_err}")
-    return "", []
+CREATOR_NAMES = re.compile(r"(?i)(ee video lo|ee reel lo|youtuber|youtube channel|instagram page|"
+                           + "|".join(re.escape(n.split(" - ")[0]) for n in YT_CREATORS.values()) + ")")
 
 
 def parse_script_reply(text: str) -> dict[str, Any]:
@@ -901,79 +714,97 @@ def parse_script_reply(text: str) -> dict[str, Any]:
         m = re.search(rf"===\s*{name}\s*===\s*(.*?)(?====\s*[A-Z ]+\s*===|\Z)", text, re.S)
         return m.group(1).strip() if m else ""
     title = section("TITLE")
-    added = [l.strip(" -*•\t") for l in section("ADDED").splitlines() if l.strip(" -*•\t")]
-    return {"title": title.splitlines()[0] if title else "", "script": section("SCRIPT"), "new_points_added": added}
+    kws = [k.strip(" -*•\t") for k in section("KEYWORDS").replace(",", "\n").splitlines() if k.strip(" -*•\t")]
+    return {"title": title.splitlines()[0] if title else "", "script": section("SCRIPT"), "keywords": kws}
 
 
-def script_problems(script: str, tech: bool = False) -> list[str]:
+def script_problems(script: str, lo: int, hi: int) -> list[str]:
     probs = []
-    lo, hi = (750, 1350) if tech else (800, 99_999)
     if len(script) < lo:
-        probs.append(f"too short ({len(script)} chars, need {'800-1,250' if tech else '900-1,500'})")
+        probs.append(f"too short ({len(script)} chars, need {lo}-{hi})")
     if len(script) > hi:
-        probs.append(f"too long ({len(script)} chars, max 1,250)")
+        probs.append(f"too long ({len(script)} chars, max {hi})")
     if len(re.findall(r"\d", script)) < 3:
         probs.append("not enough exact numbers/facts")
-    if script.count("\n") < (10 if tech else 4):
+    if script.count("\n") < 12:
         probs.append("not enough line breaks (one fact per line)")
-    banned = (r"(?i)(varun|mayya|ee video lo|ee reel lo|youtuber|instagram page)" if tech
-              else r"(?i)\b(according to|prakaram|ee video lo|ee reel lo)\b")
-    if re.search(banned, script):
-        probs.append("mentions the creator/page we got the idea from (not allowed)")
+    if CREATOR_NAMES.search(script):
+        probs.append("mentions a YouTuber/creator or 'ee video lo' (not allowed)")
     return probs
 
 
-def write_script(kind: str, topic_hint: str, ref_urls: list[str] | None = None, tech: bool = False,
-                 extra: str = "") -> dict[str, Any]:
-    ref_urls = ref_urls or []
-    facts, sources = research(topic_hint, ref_urls)
-    base = f"""You write {kind} scripts for the Dhairyam pages (Telugu audience, India first).
-{TECH_STYLE if tech else STYLE}
-{extra}
+def write_script(kind: str, material: str, chars: tuple[int, int]) -> dict[str, Any]:
+    lo, hi = chars
+    base = f"""You write {kind} scripts for Dhairyam.tech (Telugu audience, India first).
+{TECH_STYLE}
+- Length: {lo}-{hi} characters.
 
 EXAMPLE OF A PERFECT SCRIPT (copy this style, NOT its topic):
 <<<
-{TECH_EXAMPLE if tech else STYLE_EXAMPLE}
+{TECH_EXAMPLE}
 >>>
 
-TOPIC (from a viral post — use only the topic, do NOT copy it, do NOT mention who posted it):
-{topic_hint}
-
-RESEARCH (the only facts you may use):
-{facts or "(research failed — use only facts stated in the topic above, keep it short)"}
+MATERIAL (the ONLY facts you may use; every number/name must come from here):
+{material}
 
 Reply in EXACTLY this format, nothing else:
 === TITLE ===
 <hook title, under 80 chars>
 === SCRIPT ===
-<the full Tenglish script with line breaks, starting with the hook title line>
-=== ADDED ===
-- <each point we added that the original post did not have>"""
+<the full Tenglish script with line breaks, starting with the hook line>
+=== KEYWORDS ===
+<the 6-10 keywords the script is built on, comma separated>"""
     out: dict[str, Any] = {}
     prompt = base
     for attempt in range(3):
         try:
-            out = parse_script_reply(call_gemini(prompt, want_json=False))
+            out = parse_script_reply(call_gemini(prompt, want_json=False, models=GOOD_MODELS))
         except Exception as exc:
             log(f"[SCRIPT WARN] {exc}")
             break
-        probs = script_problems(out.get("script", ""), tech)
+        probs = script_problems(out.get("script", ""), lo, hi)
         if not probs:
             break
         log(f"[SCRIPT] retry {attempt + 1}: {probs}")
         prompt = base + "\n\nYOUR LAST DRAFT HAD PROBLEMS: " + "; ".join(probs) + ". Fix them and reply again in the same format."
     if not out.get("script"):
-        out = {"title": topic_hint[:80], "script": "[Gemini failed to write this script today]", "new_points_added": []}
-    if not tech:  # tech (Varun style) names news outlets on purpose; only creators are banned
-        out["script"] = re.sub(r"(?i)\b(according to|as per)\s+[A-Z][\w .&-]{1,40}[,:]?\s*", "", out["script"])
-    out["fact_sources"] = sources
-    if not facts and "Gemini failed" not in out["script"]:
-        out["title"] = "[CHECK FACTS: research failed today] " + out.get("title", "")
+        out = {"title": "[Gemini failed to write this script today]", "script": "", "keywords": []}
     return out
 
 
+def script1_material(t: dict[str, Any]) -> str:
+    c = t.get("check", {})
+    lines = [f"TOPIC: {t['topic']}  (booming: {t.get('why', '')})", "",
+             "WHAT THE TOP CREATORS SAID (main points from their videos; use the points, never name them):"]
+    for v in t["used_videos"]:
+        w = v["watch"]
+        lines.append(f"- What is happening: {w.get('why_they_cover_it', '')}")
+        lines += [f"  * {p}" for p in w.get("main_points", [])]
+        lines.append(f"  Summary: {w.get('transcript_summary', '')}")
+    lines += ["", f"CONFIRMED BY NEWS SITES / BLOGS ({', '.join(c.get('sites_covering', [])) or 'not confirmed'}):"]
+    lines += [f"  * {p}" for p in c.get("confirmed_points", [])]
+    if c.get("wrong_or_unconfirmed"):
+        lines += ["WRONG OR ONLY CLAIMS (do not state as fact; use the honesty line if you mention them):"]
+        lines += [f"  * {p}" for p in c["wrong_or_unconfirmed"]]
+    lines += ["EXTRA FACTS FROM THE SITES:"] + [f"  * {p}" for p in c.get("extra_facts", [])]
+    if c.get("india_angle"):
+        lines.append(f"INDIA ANGLE: {c['india_angle']}")
+    return "\n".join(lines)
+
+
+def script2_material(s: dict[str, Any]) -> str:
+    c = s.get("common", {})
+    lines = [f"STORY: {c.get('headline') or s['story']}  (on {s['sites']} different tech sites)",
+             "", "COMMON POINTS (said by 2+ sites; the script must be built ONLY from these):"]
+    lines += [f"  * {p.get('point', '')}  [{', '.join(p.get('sites', []))}]" for p in c.get("common_points", [])]
+    lines += ["", f"KEYWORDS: {', '.join(c.get('keywords', []))}"]
+    if c.get("india_angle"):
+        lines.append(f"INDIA ANGLE: {c['india_angle']}")
+    return "\n".join(lines)
+
+
 # =============================================================================
-# 5. GOOGLE SHEET + DOC + EMAIL
+# GOOGLE SHEET + DOC + EMAIL
 # =============================================================================
 def google_creds():
     info = json.loads(GOOGLE_SERVICE_ACCOUNT_JSON)
@@ -981,47 +812,44 @@ def google_creds():
         info, scopes=["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/documents"])
 
 
-SHEET_HEADER = ["Date (IST)", "Type", "Rank", "Title / Caption", "Creator / Outlet", "Subs", "Hours live",
-                "Likes / Views", f"Comments in last {IG_COMMENT_HOURS}h", "Script pulled (100K+)", "Speed",
-                "Total comments", "Rule passed", "Why it fits (AI)", "Link", "Used for script?"]
+SHEET_HEADER = ["Date (IST)", "Type", "Rank", "Title", "Creator / Site", "Views", "Hours live",
+                "Perf vs channel", "Paid promo?", "Used for script?", "Rule passed", "Link"]
 
 
-def sheet_rows(ig, ig_rule, story, story_rule, boom, boom_rule, yt, yt_rule) -> list[list[Any]]:
+def sheet_rows(t1, rule1, s1, t2, rule2, s2) -> list[list[Any]]:
     date = NOW_IST.strftime("%d-%b-%Y %I:%M %p")
-    rows = []
-    for i, r in enumerate(ig):
-        rc = r.get("recent_comments")
-        rows.append([date, "Instagram reel", i + 1, r["caption"][:200], "@" + r["owner"], "", r.get("hours_live", ""),
-                     r["likes"], "" if rc is None else f"{rc}/{r.get('comments_checked', '')}",
-                     "YES" if r.get("transcript") else ("FAILED" if r["likes"] >= IG_SCRIPT_LIKES else ""),
-                     f"{r.get('likes_per_hour', 0):,} likes/h", r["comments"],
-                     ig_rule + (f" ({r['note']})" if r.get("note") else ""), r.get("fit_reason", ""), r["url"],
-                     "YES" if i == 0 else ""])
-    if story:
-        label = {"major": "Major news", "innovation": "Innovation story", "ai_update": "AI update"}.get(story.get("mode"), "Story")
-        rows.append([date, f"Tech: {label}", 1, story.get("title", ""), story.get("who", "") or
-                     ", ".join(story.get("outlets", []))[:200], "", "", "", "", "", "", "", story_rule,
-                     story.get("why_people_connect", "") or story.get("why", ""), "\n".join(story.get("urls", [])), "YES"])
-    if boom:
-        rows.append([date, "Tech: AI boom", 1, boom.get("title", ""), ", ".join(boom.get("outlets", []))[:200], "", "",
-                     "", "", "", f"{boom.get('outlet_count', '')} outlets", "", boom_rule,
-                     boom.get("why_booming", ""), "\n".join(boom.get("urls", [])), "YES"])
-    for i, v in enumerate(yt):
-        rows.append([date, "YouTube (idea)", i + 1, v["title"], v["channel"], v["subscribers"], v.get("hours_live", ""),
-                     v["views"], "", "", f"{v['outlier']}x subs | {v['views_per_hour']:,} views/h", v["comments"],
-                     yt_rule, v.get("fit_reason", ""), v["url"], ""])
-    if not rows:
-        rows.append([date, "-", "", "Nothing qualified today", "", "", "", "", "", "", "", "", "", "", "", ""])
+    rows: list[list[Any]] = []
+    if t1:
+        rows.append([date, "Script 1 (creators)", "", s1.get("title", "") if s1 else t1["topic"],
+                     f"{t1['creators']} creators", "", "", "", "", "SCRIPT 1", rule1, ""])
+        for i, v in enumerate(t1["videos"]):
+            rows.append([date, "Script 1 source video", i + 1, v["title"], v["channel"], v["views"], v["hours_live"],
+                         f"{v['perf']}x", "SKIPPED (paid)" if v.get("skipped") else ("YES" if v["paid_flag"] else ""),
+                         "YES" if v.get("watch") else "", t1["topic"], v["url"]])
+        for src in t1.get("sources", []):
+            rows.append([date, "Script 1 blog check", "", src.rsplit(" ", 1)[0], "", "", "", "", "", "", "",
+                         src.rsplit(" ", 1)[-1]])
+    else:
+        rows.append([date, "Script 1 (creators)", "", "Nothing qualified", "", "", "", "", "", "", rule1, ""])
+    if t2:
+        rows.append([date, "Script 2 (news sites)", "", s2.get("title", "") if s2 else t2["story"],
+                     f"{t2['sites']} sites", "", "", "", "", "SCRIPT 2", rule2, ""])
+        for i, a in enumerate(t2["articles"]):
+            rows.append([date, "Script 2 article", i + 1, a["title"], a["site"], "", "", "", "",
+                         "READ" if a.get("read") else "", t2["story"], a["url"]])
+    else:
+        rows.append([date, "Script 2 (news sites)", "", "Nothing found", "", "", "", "", "", "", rule2, ""])
     return rows
 
 
 def recent_script_titles(creds) -> list[str]:
-    """Titles used in the last ~2 weeks (History tab), so the story finder does not repeat itself."""
+    """Topics used in the last ~2 weeks (History tab), so we never repeat a topic."""
     try:
         sheets = build("sheets", "v4", credentials=creds).spreadsheets()
-        vals = sheets.values().get(spreadsheetId=GOOGLE_SHEET_ID, range=f"'{GOOGLE_HISTORY_TAB}'!B2:D2000").execute()
-        rows = [r for r in vals.get("values", []) if len(r) >= 3 and r[0].startswith("Tech")]
-        return [r[2][:90] for r in rows[-40:]]
+        vals = sheets.values().get(spreadsheetId=GOOGLE_SHEET_ID, range=f"'{GOOGLE_HISTORY_TAB}'!B2:K3000").execute()
+        rows = [r for r in vals.get("values", []) if len(r) >= 3 and (r[0].startswith("Script") or r[0].startswith("Tech"))
+                and "source" not in r[0] and "article" not in r[0] and "check" not in r[0]]
+        return [r[2][:90] for r in rows[-30:] if r[2] and not r[2].startswith("Nothing")]
     except Exception as exc:
         log(f"[HISTORY WARN] {exc}")
         return []
@@ -1033,14 +861,11 @@ def update_sheet(creds, rows: list[list[Any]]) -> None:
     adds = [{"addSheet": {"properties": {"title": t}}} for t in (GOOGLE_SHEET_TAB, GOOGLE_HISTORY_TAB) if t not in tabs]
     if adds:
         sheets.batchUpdate(spreadsheetId=GOOGLE_SHEET_ID, body={"requests": adds}).execute()
-
-    # Today's view
-    sheets.values().clear(spreadsheetId=GOOGLE_SHEET_ID, range=f"'{GOOGLE_SHEET_TAB}'!A1:Z100").execute()
+    sheets.values().clear(spreadsheetId=GOOGLE_SHEET_ID, range=f"'{GOOGLE_SHEET_TAB}'!A1:Z200").execute()
     sheets.values().update(spreadsheetId=GOOGLE_SHEET_ID, range=f"'{GOOGLE_SHEET_TAB}'!A1",
                            valueInputOption="USER_ENTERED",
                            body={"values": [[f"Today's picks — {NOW_IST.strftime('%d %b %Y %I:%M %p IST')}"],
                                             SHEET_HEADER] + rows}).execute()
-    # History (append forever)
     existing = sheets.values().get(spreadsheetId=GOOGLE_SHEET_ID, range=f"'{GOOGLE_HISTORY_TAB}'!A1:A1").execute()
     body = rows if existing.get("values") else [SHEET_HEADER] + rows
     sheets.values().append(spreadsheetId=GOOGLE_SHEET_ID, range=f"'{GOOGLE_HISTORY_TAB}'!A1",
@@ -1049,45 +874,40 @@ def update_sheet(creds, rows: list[list[Any]]) -> None:
     log("[SHEET] Creatives + History updated.")
 
 
-def doc_section(n: int, label: str, s: dict[str, str] | None, ref_links: list[str], rule: str) -> str:
-    if not s:
-        return f"{n}. {label}\nNothing qualified today ({rule}).\n\n"
-    added = "\n".join(f"  + {p}" for p in s.get("new_points_added", []))
-    facts = "\n".join(f"  - {u}" for u in s.get("fact_sources", [])[:4])
-    refs = "\n".join(f"  - {u}" for u in ref_links)
-    return (f"{n}. {label}: {s.get('title', '')}  ({len(s.get('script', ''))} chars)\n"
-            f"{s.get('script', '').strip()}\n\n"
-            f"Our added points:\n{added}\n"
-            f"Fact sources:\n{facts}\n"
-            f"Original viral post (to re-check, NOT to read out):\n{refs}\n"
-            f"Rule passed: {rule}\n\n")
+def script_block(n: int, label: str, s: dict[str, Any] | None, rule: str, refs: list[str]) -> str:
+    if not s or not s.get("script"):
+        return f"SCRIPT {n}: {label}\nNothing qualified today ({rule}).\n\n"
+    ref_lines = "\n".join(f"  - {u}" for u in refs[:10])
+    return (f"SCRIPT {n}: {label} — {s.get('title', '')}  ({len(s['script'])} chars)\n\n"
+            f"{s['script'].strip()}\n\n"
+            f"Keywords: {', '.join(s.get('keywords', []))}\n"
+            f"Why this topic: {rule}\n"
+            f"References (to check, not to read out):\n{ref_lines}\n\n")
 
 
-def prepend_doc(creds, block: str) -> None:
-    """Wipe the WHOLE Doc first, check it is empty, then write only today's scripts
-    (old days stay in the Sheet's History tab)."""
+def write_doc(creds, block: str) -> None:
+    """Wipe the whole Doc, then write only today's 2 scripts (old days stay in the Sheet's History tab)."""
     docs = build("docs", "v1", credentials=creds).documents()
     end = docs.get(documentId=GOOGLE_DOC_ID).execute()["body"]["content"][-1]["endIndex"]
     if end > 2:
         docs.batchUpdate(documentId=GOOGLE_DOC_ID, body={"requests": [
             {"deleteContentRange": {"range": {"startIndex": 1, "endIndex": end - 1}}}]}).execute()
-    left = docs.get(documentId=GOOGLE_DOC_ID).execute()["body"]["content"][-1]["endIndex"]
-    if left > 2:
-        raise RuntimeError(f"Doc not empty after clearing (endIndex {left}); not writing so nothing gets mixed")
-    log("[DOC] whole Doc cleared")
     docs.batchUpdate(documentId=GOOGLE_DOC_ID, body={"requests": [
         {"insertText": {"location": {"index": 1}, "text": block}}]}).execute()
-    log("[DOC] today's scripts written")
+    log("[DOC] today's 2 scripts written")
 
 
-def send_email(lines: list[str]) -> None:
+def send_email(block: str, subject_bits: list[str]) -> None:
     today = NOW_IST.strftime("%d %b %Y")
-    items = "".join(f"<p>{l}</p>" for l in lines)
-    html = (f"<div style='font-family:Arial;line-height:1.6;color:#111'><h2>Daily Viral Brief — {today}</h2>{items}"
-            f"<hr/><p><a href='{DOC_URL}'>Open scripts (Doc)</a> · <a href='{SHEET_URL}'>Check links &amp; numbers (Sheet)</a></p></div>")
+    body = escape(block).replace("\n", "<br/>")
+    html = (f"<div style='font-family:Arial;line-height:1.55;color:#111;max-width:720px'>"
+            f"<h2>Dhairyam.tech — 2 scripts for {today}</h2>{body}"
+            f"<hr/><p><a href='{DOC_URL}'>Open in Doc</a> · <a href='{SHEET_URL}'>Sources (Sheet)</a></p></div>")
     msg = MIMEMultipart("alternative")
-    msg["Subject"], msg["From"], msg["To"] = f"Daily Viral Brief — {today}", GMAIL_ADDRESS, RECIPIENT_EMAIL
-    msg.attach(MIMEText(html, "html"))
+    msg["Subject"] = f"Dhairyam.tech scripts {today}: " + " | ".join(b[:60] for b in subject_bits)
+    msg["From"], msg["To"] = GMAIL_ADDRESS, RECIPIENT_EMAIL
+    msg.attach(MIMEText(block, "plain", "utf-8"))
+    msg.attach(MIMEText(html, "html", "utf-8"))
     with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
         server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
         server.sendmail(GMAIL_ADDRESS, [RECIPIENT_EMAIL], msg.as_string())
@@ -1097,70 +917,34 @@ def send_email(lines: list[str]) -> None:
 # =============================================================================
 # MAIN
 # =============================================================================
-def safe(fn, *args, default=None):
-    try:
-        return fn(*args)
-    except Exception as exc:
-        log(f"[ERROR] {fn.__name__}: {exc}")
-        return default
-
-
 def main() -> None:
-    log(f"[START] {NOW_IST.isoformat()}")
+    log(f"[START] {NOW_IST.isoformat()}{' (DRY RUN)' if DRY_RUN else ''}")
     creds = google_creds()
+    used = recent_script_titles(creds)
 
-    # 1. Instagram: reels tab, reel by reel (no hashtags)
-    ig, ig_rule = safe(run_instagram_reels_tab, creds, default=([], "Instagram step failed"))
-    # YouTube top India education videos: Sheet only (ideas), no script
-    yt, yt_rule = safe(run_youtube_waterfall, default=([], "YouTube step failed"))
-    # 2. Dhairyam.tech story: major news of the day, else innovation story, else latest AI update
-    news24 = safe(collect_news, 24, default=[]) or []
-    story, story_rule = safe(run_tech_story, news24, recent_script_titles(creds),
-                             default=(None, "Story step failed"))
-    # 3. AI boom: the AI story everyone is reacting to
-    boom, boom_rule = safe(run_ai_boom, (story or {}).get("title", ""), default=(None, "AI boom step failed"))
+    # SCRIPT 1: what the top creators are all talking about (last 3 days)
+    t1, rule1 = safe(run_script1_research, creds, used, default=(None, "Script 1 step failed"))
+    s1 = write_script("~1 min 30 s Dhairyam.tech tech news reel", script1_material(t1), SCRIPT1_CHARS) if t1 else None
 
-    # Scripts (topic only -> research -> our own version)
-    s_ig = None
-    if ig:
-        top = ig[0]
-        hint = f"{top.get('topic', '')}: {top['caption']}"
-        if top.get("transcript"):
-            hint += f"\nWHAT THE VIRAL REEL SAYS (topic only, never copy):\n{top['transcript'][:2500]}"
-        s_ig = write_script("Instagram Reel", hint)
-    s_story = None
-    if story:
-        hint = f"{story.get('title', '')}. {story.get('summary', '')} Who: {story.get('who', '')}"
-        if story.get("mode") == "innovation":
-            s_story = write_script("Dhairyam.tech innovation story reel", hint, story.get("urls", []), tech=True,
-                                   extra=STORY_EXTRA)
-        else:
-            s_story = write_script("Dhairyam.tech tech news reel", hint, story.get("urls", []), tech=True)
-    s_boom = (write_script("Dhairyam.tech AI news reel", f"{boom['title']}. {boom.get('summary', '')}",
-                           boom.get("urls", []), tech=True) if boom else None)
+    # SCRIPT 2: the story on the most tech sites, built only from their common points
+    avoid = used + ([t1["topic"]] if t1 else [])
+    t2, rule2 = safe(run_script2_research, avoid, default=(None, "Script 2 step failed"))
+    s2 = write_script("Dhairyam.tech news reel", script2_material(t2), SCRIPT2_CHARS) if t2 else None
 
-    story_label = {"major": "DHAIRYAM.TECH: MAJOR NEWS (replaces innovation today)",
-                   "innovation": "DHAIRYAM.TECH: INNOVATION STORY",
-                   "ai_update": "DHAIRYAM.TECH: LATEST AI UPDATE (no innovation story found)"}.get(
-        (story or {}).get("mode"), "DHAIRYAM.TECH STORY")
-    ig_section = doc_section(1, "INSTAGRAM VIRAL REEL", s_ig, [r["url"] for r in ig], ig_rule)
-    if ig and ig[0].get("transcript"):
-        ig_section += f"Original reel script (pulled, {ig[0]['likes']:,} likes, for reference only):\n{ig[0]['transcript']}\n\n"
-    block = (f"==================================================\n"
-             f"DATE: {NOW_IST.strftime('%d %b %Y — %I:%M %p IST')}\n"
+    refs1 = ([v["url"] for v in (t1 or {}).get("used_videos", [])] + (t1 or {}).get("sources", []))
+    refs2 = [f"{a['site']}: {a['url']}" for a in (t2 or {}).get("articles", [])]
+    block = (f"DATE: {NOW_IST.strftime('%d %b %Y — %I:%M %p IST')}\n"
              f"==================================================\n\n"
-             + ig_section
-             + doc_section(2, story_label, s_story, (story or {}).get("urls", []), story_rule)
-             + doc_section(3, "DHAIRYAM.TECH: AI BOOM NEWS", s_boom, (boom or {}).get("urls", []), boom_rule)
-             + "\n")
-
-    safe(update_sheet, creds, sheet_rows(ig, ig_rule, story, story_rule, boom, boom_rule, yt, yt_rule))
-    safe(prepend_doc, creds, block)
-    safe(send_email, [
-        f"<b>1. Instagram reel:</b> {(s_ig or {}).get('title', 'nothing qualified')} <i>({ig_rule})</i>",
-        f"<b>2. {story_label.title()}:</b> {(s_story or {}).get('title', 'nothing found')} <i>({story_rule})</i>",
-        f"<b>3. AI boom news:</b> {(s_boom or {}).get('title', 'nothing found')} <i>({boom_rule})</i>",
-    ])
+             + script_block(1, "WHAT TOP CREATORS ARE TALKING ABOUT", s1, rule1, refs1)
+             + "==================================================\n\n"
+             + script_block(2, "BOOMING ON THE TECH SITES", s2, rule2, refs2))
+    print("\n" + block)
+    if DRY_RUN:
+        log("[DRY RUN] no Sheet / Doc / email")
+        return
+    safe(update_sheet, creds, sheet_rows(t1, rule1, s1, t2, rule2, s2))
+    safe(write_doc, creds, block)
+    safe(send_email, block, [(s1 or {}).get("title") or "no script 1", (s2 or {}).get("title") or "no script 2"])
     log("[DONE]")
 
 

@@ -1,22 +1,26 @@
-name: Daily Viral Agent (scripts by ~10 AM IST)
-run-name: ${{ (github.event_name == 'schedule' || inputs.daily == 'true') && 'Daily run' || 'Manual test' }}
+name: Dhairyam.tech Daily Agent (2 scripts, 11 AM IST)
+run-name: ${{ inputs.dry_run == 'true' && 'Dry run (test)' || ((github.event_name == 'schedule' || inputs.daily != 'false') && 'Daily run' || 'Manual test') }}
 
-# MAIN TRIGGER: cron-job.org calls the "Run workflow" API at 08:15 IST with daily=true
-# (GitHub's own schedule is often hours late or skipped, so it is only a backup).
-# Every "Daily run" first checks whether a Daily run already succeeded today (IST) and
-# exits in seconds if so, so there is never a double run.
+# MAIN TRIGGER: cron-job.org calls the "Run workflow" API at 11:00 IST with daily=true, auto=true.
+# MANUAL: "Run workflow" button in GitHub (daily=true by default) runs at ANY time (e.g. early morning) and
+# counts as today's run, so the 11:00 IST automatic run skips itself that day.
+# GitHub's own schedule is often hours late, so it is only a backup.
 on:
   schedule:
-    - cron: "17 5 * * *"   # 10:47 IST backup
-    - cron: "17 8 * * *"   # 13:47 IST last backup
+    - cron: "45 6 * * *"   # 12:15 IST backup
+    - cron: "15 8 * * *"   # 13:45 IST last backup
   workflow_dispatch:
     inputs:
-      wait_minutes:
-        description: "Minutes between 1st and 2nd check (0 = quick test)"
-        required: false
-        default: "75"
       daily:
-        description: "true = counts as today's daily run (used by cron-job.org)"
+        description: "true = counts as today's run (the 11 AM auto run then skips). false = extra test run"
+        required: false
+        default: "true"
+      auto:
+        description: "true only for cron-job.org (skips if today's run is already done)"
+        required: false
+        default: "false"
+      dry_run:
+        description: "true = test only: print the scripts, no email / Sheet / Doc"
         required: false
         default: "false"
 
@@ -31,27 +35,28 @@ concurrency:
 jobs:
   run-agent:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 60
     steps:
-      - name: Skip if today's run already succeeded
+      - name: Skip if today's run is already done
         id: guard
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.daily }}" != "true" ]; then
-            echo "Manual test run"; echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.auto }}" != "true" ]; then
+            echo "Started by hand: always runs"; echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           TODAY=$(TZ=Asia/Kolkata date +%Y-%m-%d)
           HOUR=$(TZ=Asia/Kolkata date +%-H)
-          # GitHub crons can fire 10-15 h late (e.g. 2 AM IST). Only run between 08:00 and 17:59 IST.
+          # GitHub crons can fire 10-15 h late (e.g. 2 AM IST). Automatic runs only between 08:00 and 17:59 IST.
           if [ "$HOUR" -lt 8 ] || [ "$HOUR" -ge 18 ]; then
             echo "Outside the 08:00-18:00 IST window (hour $HOUR), skipping late trigger"; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          # A queued run starts the instant the previous one ends, before GitHub marks it "success": wait first.
-          sleep 45
-          # Count only today's successful Daily runs that started inside the window
-          DONE=$(gh api "repos/${{ github.repository }}/actions/workflows/daily_tech_news.yml/runs?status=success&per_page=30"             --jq "[.workflow_runs[] | select(.display_title == \"Daily run\" and .id != ${{ github.run_id }}) | select((.created_at | fromdateiso8601 + 19800 | strftime(\"%Y-%m-%d\")) == \"$TODAY\") | select((.created_at | fromdateiso8601 + 19800 | strftime(\"%H\") | tonumber) >= 8 and (.created_at | fromdateiso8601 + 19800 | strftime(\"%H\") | tonumber) < 18)] | length")
-          echo "Successful daily runs today (IST $TODAY): $DONE"
+          sleep 45   # a queued run starts the instant the previous one ends, before GitHub marks it "success"
+          # A REAL run today = a successful "Daily run" (manual or automatic, any hour) that took 4+ minutes
+          # (runs that only skipped finish in about 1 minute).
+          DONE=$(gh api "repos/${{ github.repository }}/actions/workflows/daily_tech_news.yml/runs?status=success&per_page=30" \
+            --jq "[.workflow_runs[] | select(.display_title == \"Daily run\" and .id != ${{ github.run_id }}) | select((.created_at | fromdateiso8601 + 19800 | strftime(\"%Y-%m-%d\")) == \"$TODAY\") | select(((.updated_at | fromdateiso8601) - (.run_started_at | fromdateiso8601)) > 240)] | length")
+          echo "Real runs already done today (IST $TODAY): $DONE"
           if [ "$DONE" -gt 0 ]; then echo "run=false" >> "$GITHUB_OUTPUT"; else echo "run=true" >> "$GITHUB_OUTPUT"; fi
 
       - name: Checkout repository
@@ -72,25 +77,18 @@ jobs:
       - name: Run agent
         if: steps.guard.outputs.run == 'true'
         env:
+          DRY_RUN: ${{ inputs.dry_run == 'true' && '1' || '0' }}
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          APIFY_API_TOKEN: ${{ secrets.APIFY_API_TOKEN }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
           # Optional tuning (Settings -> Secrets and variables -> Actions -> Variables)
-          IG_LIKES_MIN: ${{ vars.IG_LIKES_MIN }}
-          IG_SCRIPT_LIKES: ${{ vars.IG_SCRIPT_LIKES }}
-          IG_RECENT_COMMENTS_MIN: ${{ vars.IG_RECENT_COMMENTS_MIN }}
-          IG_COMMENT_HOURS: ${{ vars.IG_COMMENT_HOURS }}
-          APIFY_MAX_RESULTS_PER_DAY: ${{ vars.APIFY_MAX_RESULTS_PER_DAY }}
-          IG_EXTRA_HANDLES: ${{ vars.IG_EXTRA_HANDLES }}
+          YT_LOOKBACK_HOURS: ${{ vars.YT_LOOKBACK_HOURS }}
+          YT_MIN_PERF: ${{ vars.YT_MIN_PERF }}
           YT_MIN_VIEWS: ${{ vars.YT_MIN_VIEWS }}
-          YT_MAX_SUBS: ${{ vars.YT_MAX_SUBS }}
-          YT_MIN_OUTLIER: ${{ vars.YT_MIN_OUTLIER }}
-          YT_MIN_RECENT_COMMENTS: ${{ vars.YT_MIN_RECENT_COMMENTS }}
-          NEWS_MIN_SOURCES: ${{ vars.NEWS_MIN_SOURCES }}
-          MAJOR_MIN_SOURCES: ${{ vars.MAJOR_MIN_SOURCES }}
+          YT_WATCH_MAX: ${{ vars.YT_WATCH_MAX }}
+          NEWS_MIN_SITES: ${{ vars.NEWS_MIN_SITES }}
           GEMINI_MODELS: ${{ vars.GEMINI_MODELS }}
         run: python agent.py
