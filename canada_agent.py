@@ -646,36 +646,37 @@ def workday_jobs(host: str, tenant: str, site: str, where: str, max_detail: int 
     return out
 
 
-def eightfold_jobs(host: str, domain: str, where: str, max_detail: int = 25) -> list[dict[str, Any]]:
+def eightfold_jobs(host: str, domain: str, where: str, max_detail: int = 25, max_list: int = 300) -> list[dict[str, Any]]:
     """Official Eightfold careers site (e.g. jobs.nvidia.com). Workday blocks servers, this one does not."""
     hdr = {"User-Agent": BROWSER_UA["User-Agent"], "Accept": "application/json"}
     loc = "Canada" if where == "canada" else "India"
     check = _is_canada if where == "canada" else _is_india
     out: list[dict[str, Any]] = []
-    for start in range(0, 60, 10):
+    for start in range(0, max_list, 10):
         d = requests.get(f"https://{host}/api/pcsx/search", headers=hdr, timeout=30,
                          params={"domain": domain, "query": "", "location": loc, "start": start,
                                  "sort_by": "timestamp"}).json().get("data", {})
         pos = d.get("positions", [])
         for p in pos:
             locs = [l for l in p.get("locations", []) if check(l)]
-            if not locs or len(out) >= max_detail:
+            if not locs or len(out) >= max_list:
                 continue
             dt = datetime.fromtimestamp(p.get("postedTs") or p.get("creationTs") or 0, tz=timezone.utc)
             if (NOW_UTC - dt) > timedelta(days=60):
                 continue
             text = ""
-            try:
-                x = requests.get(f"https://{host}/api/pcsx/position_details", headers=hdr, timeout=30,
-                                 params={"position_id": p["id"], "domain": domain, "hl": "en"}).json().get("data", {})
-                text = _plain(x.get("jobDescription", ""))
-                time.sleep(0.3)
-            except Exception as exc:
-                log(f"[EIGHTFOLD WARN] {p.get('name')}: {exc}")
+            if len(out) < max_detail:
+                try:
+                    x = requests.get(f"https://{host}/api/pcsx/position_details", headers=hdr, timeout=30,
+                                     params={"position_id": p["id"], "domain": domain, "hl": "en"}).json().get("data", {})
+                    text = _plain(x.get("jobDescription", ""))
+                    time.sleep(0.3)
+                except Exception as exc:
+                    log(f"[EIGHTFOLD WARN] {p.get('name')}: {exc}")
             out.append({"role": p.get("name", ""), "location": " / ".join(locs), "posted": dt.strftime("%d %b"),
                         "link": f"https://{host}{p.get('positionUrl', '')}", "text": text,
                         "workplace": p.get("workLocationOption", "")})
-        if len(pos) < 10 or len(out) >= max_detail:
+        if len(pos) < 10 or len(out) >= max_list:
             break
     return out
 
@@ -838,6 +839,36 @@ def tech_hiring_list() -> list[dict[str, Any]]:
     return found[:100]
 
 
+ROLE_TYPES = [("SDE / Software Engineer", r"software|developer|engineer(?!ing manager)|sde|full.?stack|backend|frontend"),
+              ("Data / Analyst", r"data|analyst|analytics"), ("AI / ML", r"\bai\b|machine learning|\bml\b|research scientist"),
+              ("Cloud / DevOps / SRE", r"cloud|devops|\bsre\b|reliability|platform|infrastructure"),
+              ("Security", r"security"), ("QA / Test", r"\bqa\b|test"), ("Product / Design", r"product|design|ux"),
+              ("Mobile", r"mobile|ios|android")]
+
+
+def list_facts(found: list[dict[str, Any]]) -> str:
+    roles = [j for c in found for j in c["jobs"]]
+    lows, highs = [], []
+    for j in roles:
+        t = j.get("text", "")
+        pays = [(int(a.replace(",", "")), int(b.replace(",", "")), (cur or "").upper())
+                for a, b, cur in PAY_RE.findall(t) + PAY_RE2.findall(t)]
+        pays = [x for x in pays if x[2] in ("CAD", "") and 30000 <= x[0] <= x[1] <= 600000]
+        if pays:
+            lows.append(pays[0][0]); highs.append(pays[0][1])
+    types = [(name, sum(bool(re.search(rx, j["role"], re.I)) for j in roles)) for name, rx in ROLE_TYPES]
+    types = [f"{n} ({k})" for n, k in sorted(types, key=lambda x: -x[1]) if k]
+    junior = [j["role"] for j in roles if JUNIOR_RE.search(j["role"]) and not SENIOR_RE.search(j["role"])]
+    remote = sum(bool(re.search(r"(?i)remote", j["location"])) for j in roles)
+    pay = (f"${min(lows):,} - ${max(highs):,} CAD per year = almost {lpa(min(lows))} nunchi {lpa(max(highs))} "
+           f"(from {len(lows)} postings that list pay)" if lows else "NOT LISTED (do not mention pay)")
+    return (f"- Companies: {len(found)} | total Canada tech roles: {len(roles)}\n- Role types (count): {', '.join(types)}\n"
+            f"- Pay range: {pay}\n- Junior / new-grad / intern roles: {len(junior)}"
+            + (f" (e.g. {'; '.join(junior[:3])})" if junior else " (so say these are mostly experienced roles)")
+            + f"\n- Roles marked remote: {remote}\n- Top company: {found[0]['company']} with {found[0]['count']} roles\n"
+            f"- Visa sponsorship: NOT stated in this data - say 'sponsorship details posting lo check cheyandi'\n")
+
+
 def list_topic(found: list[dict[str, Any]]) -> str:
     n = len(found)
     rows = "\n".join(f"{i}) {c['company']}: {c['count']} Canada tech roles | cities: {', '.join(c['cities']) or 'see site'}"
@@ -847,33 +878,43 @@ def list_topic(found: list[dict[str, Any]]) -> str:
             f"has exactly {n} companies (round DOWN for a hook, e.g. '{max(10, n // 10 * 10)}+'). Name the top 5 with "
             f"their role counts + cities. These are for people who can work in Canada (PGWP / work permit / PR); "
             f"visa sponsorship is NOT stated in this data, so say 'sponsorship posting lo check cheyandi'. "
-            f"Comment keyword: LIST.\n{rows}")
+            f"Comment keyword: LIST.\nVERIFIED TOTALS (use exactly these):\n{list_facts(found)}COMPANIES:\n{rows}")
+
+
+EXAMPLE_LIST = """Canada lo job chustunara?
+Canada Startups lo 60+ Companies - 500+ Roles - Tech & Non-Tech lo hiring!
+Special - 8 Startups ki LMIA kuda avasaram ledu!
+SDE, Data Analyst, Business Analyst, Marketing, Product, Finance lanti chala roles unnai.
+Freshers ayina, experienced ayina - iddaru apply cheyochu.
+Pay $60K to $200K CAD per year - ante almost 36 LPA nunchi 1.2 Crore! Role & experience batti maaruthundi.
+Canada lo PGWP unna vallaki best chance! Competition kuda ekkuva, so early ga apply cheyandi.
+India nunchi apply chestunte, mundu work permit undalsina avasaram ledu - offer vaste company help chesthundi.
+Complete startup sheet ready chesanu - startup name, role, apply link, expected CTC - anni details unnai.
+Comment lo "STARTUP" ani type cheyandi, DM chestha!
+Canada lo job chustunna mee friends ki share cheyandi, genuine Canada job updates kosam @kranthi.in.canada ni follow avvandi!"""
 
 
 # =============================================================================
 # 4e. SCRIPT 2: ONE JOB THEME PER DAY (Job Bank)
 # =============================================================================
-JOB_THEMES = [  # rotates daily, starting 02 Dec 2026 with Healthcare
+JOB_THEMES = [  # one theme a day, 7 themes = no repeat inside a week (user order 02 Dec 2026), starts 03 Dec 2026
+    {"name": "BTech / Engineering", "kw": "BTECH", "searches": ["civil engineer", "mechanical engineer",
+     "electrical engineer", "industrial engineer", "engineering technician", "project engineer", "quality engineer"]},
     {"name": "Healthcare", "kw": "HEALTH", "searches": ["registered nurse", "personal support worker", "nurse aide",
      "licensed practical nurse", "health care aide", "medical laboratory", "pharmacy assistant"]},
-    {"name": "IT / Tech", "kw": "IT", "searches": ["software developer", "programmer", "data analyst", "web developer",
+    {"name": "Bank", "kw": "BANK", "searches": ["bank teller", "financial services representative", "loan officer",
+     "mortgage", "bank", "credit analyst", "financial advisor"]},
+    {"name": "IT", "kw": "IT", "searches": ["software developer", "programmer", "data analyst", "web developer",
      "IT support", "QA tester", "cloud engineer", "database", "network technician"]},
     {"name": "Caregiver / Home Child Care", "kw": "CARE", "searches": ["home child care provider", "caregiver",
      "nanny", "home support worker", "babysitter", "live-in caregiver"]},
-    {"name": "Skilled Trades", "kw": "TRADES", "searches": ["welder", "electrician", "carpenter", "plumber",
-     "heavy duty mechanic", "automotive technician", "millwright"]},
-    {"name": "Truck Driver / Transport", "kw": "DRIVER", "searches": ["truck driver", "long haul driver",
-     "delivery driver", "bus driver", "forklift operator"]},
-    {"name": "Food Service / Hospitality", "kw": "FOOD", "searches": ["cook", "food service supervisor", "baker",
-     "chef", "restaurant manager", "hotel front desk", "housekeeping"]},
-    {"name": "Farm / Agriculture", "kw": "FARM", "searches": ["farm worker", "general farm worker", "greenhouse worker",
-     "harvesting labourer", "livestock worker", "nursery worker"]},
-    {"name": "Warehouse / Retail / Customer Service", "kw": "JOB", "searches": ["warehouse", "retail supervisor",
-     "customer service", "cashier supervisor", "store supervisor", "material handler"]},
-    {"name": "Office / Accounting", "kw": "OFFICE", "searches": ["accounting", "bookkeeper", "administrative assistant",
-     "payroll", "office manager", "financial analyst"]},
+    {"name": "Doctors", "kw": "DOCTOR", "searches": ["family physician", "physician", "general practitioner",
+     "specialist physician", "psychiatrist", "anesthesiologist", "dentist"]},
+    {"name": "Top Tier-1 (highest paying)", "kw": "TIER1", "sort": "pay", "searches": ["director", "senior manager",
+     "engineering manager", "computer and information systems manager", "financial manager", "physician",
+     "pharmacist", "lawyer", "architect"]},
 ]
-THEME_START = datetime(2026, 12, 2).toordinal()
+THEME_START = datetime(2026, 12, 3).toordinal()
 
 
 def todays_theme() -> dict[str, Any]:
@@ -952,7 +993,26 @@ def company_facts(c: dict[str, Any]) -> dict[str, Any]:
     else:
         sponsor = "NOT MENTIONED in any posting (do not claim yes or no)"
     lo, hi = (min(lows), max(highs)) if lows else (None, None)
+    # intern / hourly pay (e.g. "29 CAD - 69 CAD" per hour) -> monthly at full time (40 h x 52 / 12)
+    interns, h_lo, h_hi = [], [], []
+    for j in jobs:
+        if not re.search(r"(?i)intern|co-?op", j["role"]):
+            continue
+        interns.append(j["role"])
+        m = re.search(r"(?:CA)?\$?\s?(\d{2,3}(?:\.\d+)?)\s*(?:CAD)?\s*(?:-|–|—|to)\s*(?:CA)?\$?\s?(\d{2,3}(?:\.\d+)?)\s*(?:CAD)?"
+                      r"(?=[^.]{0,40}(?:hour|/hr|hr\b))|hourly rate[^.]{0,80}?(\d{2,3}(?:\.\d+)?)\s*CAD\s*(?:-|–|—)\s*"
+                      r"(\d{2,3}(?:\.\d+)?)\s*CAD", j.get("text", ""), re.I)
+        if m:
+            a, b = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+            if 15 <= float(a) <= float(b) <= 200:
+                h_lo.append(float(a)); h_hi.append(float(b))
+    intern_pay = ""
+    if h_lo:
+        mlo, mhi = min(h_lo) * 40 * 52 / 12, max(h_hi) * 40 * 52 / 12
+        intern_pay = (f"${min(h_lo):g} - ${max(h_hi):g} CAD per HOUR (official) = at full time about "
+                      f"${mlo:,.0f} - ${mhi:,.0f} CAD per MONTH (say 'almost', it is 40 h/week maths)")
     return {
+        "interns": interns, "intern_pay": intern_pay,
         "count": len(jobs), "cities": sorted(cities.items(), key=lambda x: -x[1]),
         "pay_cad": f"${lo:,} - ${hi:,} CAD per year" if lo else "NOT LISTED (do not mention pay)",
         "pay_lpa": f"almost {lpa(lo)} nunchi {lpa(hi)}" if lo else "",
@@ -1015,6 +1075,10 @@ def company_topic(c: dict[str, Any]) -> str:
             f"- Work mode: {f['work_mode']}\n"
             f"- Seniority: {f['seniority']}\n"
             f"- Visa sponsorship: {f['sponsorship']}\n"
+            + (f"- Internships in Canada ({len(f['interns'])}, for STUDENTS still in college, not graduates): "
+               f"{'; '.join(f['interns'][:4])}\n" if f["interns"] else "- Internships in Canada: none\n")
+            + (f"- Intern pay: {f['intern_pay']}\n" if f["intern_pay"] else "")
+            + f"- India roles open on the official site: {c.get('india_total') or len(c['india'])}\n"
             f"ROLES:\n{roles}"
             + (f"\nINDIA ROLES (official, {len(c['india'])} found; cities: {india_cities(c['india'])}):\n{ind}" if ind else
                "\nINDIA: no India roles found on the official site today - do not invent any.")
@@ -1033,7 +1097,7 @@ def india_cities(jobs: list[dict[str, Any]]) -> str:
     return ", ".join(f"{k} ({v})" for k, v in sorted(cnt.items(), key=lambda x: -x[1])) or "see postings"
 
 
-def india_jobs_pick(jobs: list[dict[str, Any]], n: int = 3) -> list[dict[str, Any]]:
+def india_jobs_pick(jobs: list[dict[str, Any]], n: int = 3, by_pay: bool = False) -> list[dict[str, Any]]:
     """3 Job Bank jobs open to applicants without a Canadian work permit: different roles, fresher-friendly first,
     then higher pay."""
     def hourly(j):
@@ -1041,7 +1105,7 @@ def india_jobs_pick(jobs: list[dict[str, Any]], n: int = 3) -> list[dict[str, An
         v = float(m.group(1).replace(",", "")) if m else 0
         return v if "hour" in j.get("salary", "") else v / 2080 if "annual" in j.get("salary", "") else v
     pool = sorted([j for j in jobs if j.get("open_to_abroad")] or jobs,
-                  key=lambda j: (j.get("level") != "Fresher", -hourly(j)))
+                  key=lambda j: (-hourly(j),) if by_pay else (j.get("level") != "Fresher", -hourly(j)))
     # mix: best IT job first if any, then the rest (any job type)
     it = [j for j in pool if j.get("it_or_non_it") == "IT"][:1]
     pool = it + [j for j in pool if j not in it]
@@ -1102,6 +1166,20 @@ VIRAL_PATTERNS: dict[str, dict[str, str]] = {
 6. One-line honest disclaimer (average times vary, not a guarantee) when numbers are estimates.
 7. CTA: "Complete PDF guide (document checklist + step-by-step) ready chesa - nannu follow chesi '<KEYWORD>' ani comment
    cheyandi, DM chestha!" """},
+    "L": {"name": "N+ COMPANIES, N+ ROLES - SHEET", "reel": "the user's approved list reel instagram.com/reel/DfizOyWOR_z ('Canada Startups lo 60+ companies, 500+ roles')",
+          "how": """40-50 s, 650-900 characters, fast, every line one fact:
+1. HOOK: "Canada lo job chustunara?"
+2. BIG NUMBERS: "Canada lo <N>+ tech companies - <R>+ roles - <category mix> lo hiring!" (N, R rounded DOWN from the facts).
+3. SPECIAL: one surprising VERIFIED fact from the facts, said as "Special - ..." (e.g. the top company and its role
+   count, remote roles, internships). Never claim LMIA-exempt / sponsorship unless the facts say it.
+4. ROLE TYPES: "SDE, Data, Cloud, Security ... lanti chala roles unnai!" - only role types in the facts.
+5. WHO: "Freshers ayina, experienced ayina - iddaru apply cheyochu" ONLY if the facts show junior/intern roles;
+   otherwise "Ivi ekkuva experienced roles".
+6. PAY: "Pay $<lo>K to $<hi>K CAD per year - ante <LPA> nunchi <LPA/Crore>! Role & experience batti maaruthundi."
+7. CANADA vs INDIA: "Canada lo PGWP / Work Permit / PR unna vallaki best chance! Competition kuda ekkuva, so
+   early ga apply cheyandi." + India line exactly as the sponsorship facts allow.
+8. SHEET: "Complete sheet ready chesanu - company name, role, city, apply link, pay - anni details unnai."
+9. CTA: 'Comment lo "<KEYWORD>" ani type cheyandi, DM chestha!' + share with friends + follow @kranthi.in.canada."""},
     "C": {"name": "TOP-N LIST + SHEET", "reel": "'TOP 30 COMPANIES HIRING IN CANADA' (125K) and '60+ companies hiring' (26K)",
           "how": """35-50 s, 600-900 characters.
 1. HOOK with the number + month: "TOP <N> <companies / jobs> hiring in Canada - <Month Year>!"
@@ -1112,13 +1190,36 @@ VIRAL_PATTERNS: dict[str, dict[str, str]] = {
    India, give the India fallback only if the facts have one.
 6. CTA: 'Full list kavala? Comment "LIST" - Excel sheet DM chestha!' + follow line."""},
     "D": {"name": "COMPANY SPLIT CANADA | INDIA", "reel": "'Cognizant HIRING FRESHERS - any graduate' (124K) and 'Concentrix MASS HIRING' (88K)",
-          "how": """40-55 s, 650-950 characters.
-1. HOOK: "Canada lo good news - <Company> hiring!" (+ "Canada + India" if both).
-2. CANADA block: cities, 3-4 roles, pay CAD + LPA, eligibility ("Canada lo Work Permit / PR / PGWP unte...").
-3. Honest note about who fits (experienced vs freshers, special backgrounds) exactly as the facts show.
-4. INDIA block (only if the facts have India roles): roles, cities, freshers / any graduate, process.
-5. Scam line: company never charges a fee, apply only on the official careers site.
-6. CTA: 'Comment "<COMPANY NAME>" - official links PDF DM chestha!' + follow line."""},
+          "how": """45-60 s, 900-1,250 characters. THE USER'S APPROVED FORMAT (Nvidia, 02 Dec 2026) - follow it beat by beat:
+1. PAY HOOK: the single most eye-catching VERIFIED number first. If intern pay is in the facts: "<COMPANY> lo
+   <season> internships ki per hour $<max> CAD varaku pay chesthunnaru, ante full-time ga nelaki almost $<monthly>+ CAD!"
+   Otherwise the top yearly pay: "<COMPANY> Canada lo <role> ki <X> Crore / LPA varaku package!"
+2. EARLY CTA (line 2): '"<COMPANY>" ani comment cheyandi, ela apply cheyalo complete details mee DM ki share chestanu.'
+3. TURN: "Kani best part enti ante, interns ey kakunda Canada mariyu India lo chala full-time tech jobs kuda open ga unnai."
+   (drop "interns ey kakunda" when there are no internships).
+4. CANADA: "Okka <top city> lone <N> active roles unnai: <role 1>, <role 2>, <role 3> lanti positions."
+5. PAY: "Ee roles ki pay $<lo> nunchi $<hi> CAD varaku undi, ante mana currency lo almost <LPA> nunchi <LPA/Crore> per year!"
+6. WHO FITS: "Canada lo already Work Permit, PGWP leda PR unna vallaki idi golden chance." + the sponsorship line
+   exactly as the facts say.
+7. STUDENTS (only if internships): "College lo chaduvuthunna students ki <season> internships kuda unnai."
+8. INDIA (only if India roles): "India lo kuda <city>, <city>, <city> lo <N>+ roles open ga unnai, <role> nunchi
+   <role> varaku." Use only cities / roles in the facts.
+9. "Ee jobs anni, pay details mariyu official apply links kalipi oka PDF ready chesanu."
+10. '"<COMPANY>" ani comment cheyandi, PDF direct ga mee DM ki pampisthanu.'
+11. Scam line, then "Genuine Canada job updates kosam @kranthi.in.canada ni follow avvandi!" """},
+    "J": {"name": "THEME JOBS FROM INDIA - 1st / 2nd / 3rd", "reel": "the user's approved Job Bank reel instagram.com/reel/DgQey4dh9z6 (02 Dec 2026)",
+          "how": """45-60 s, 750-1,000 characters. Copy the APPROVED EXAMPLE beat by beat, only the theme / jobs change:
+1. HOOK: "Canada lo <THEME> job kosam chustunara? Ayithe ee video meekosame!" (theme word from TODAY'S THEME).
+2. "Canadian work permit lekunda, India nunchi direct apply cheyagalige <THEME> jobs list ready chesanu!"
+3. EARLY CTA: 'Mundu nannu follow ayyi "<KEYWORD>" ani comment cheyandi, official apply links DM chestha!'
+4. "1st)" "2nd)" "3rd)": each = employer (or 'oka family') + city/province + role + pay per hour (+ LPA for the
+   best-paid one) + vacancies if >1 + the ONE key requirement (licence / certificate / years) or 'freshers kuda
+   apply cheyochu' + 'stay kuda istharu' when housing is YES.
+5. WORK PERMIT LINE: "Apply cheyadaniki mundu work permit avasaram ledu. Job offer vaste, employer LMIA tho work
+   permit process chestaru."
+6. Scam line: "Gurthunchukondi, ee jobs kosam evaru dabbulu adigina ivvakandi. Official Job Bank site lo matrame apply cheyandi."
+7. "Canada lo <THEME> job kosam chustunna mee friends ki ee video share cheyandi, and follow @kranthi.in.canada for
+   genuine Canada jobs!" """},
     "E": {"name": "TOP-3 COUNTDOWN, LAST ONE IS BEST", "reel": "'Searching JOBS IN CANADA?' - top 3 websites, last dhi miss avvakandi (73K)",
           "how": """35-50 s, 600-900 characters.
 1. HOOK: "Canada lo <job / X> kosam chustunara? Top 3 <jobs / sites / tips> chepthunna - LAST dhi miss avvakandi!"
@@ -1156,8 +1257,8 @@ VIRAL_PATTERNS: dict[str, dict[str, str]] = {
 # in one run, so the five scripts always look different and consecutive days get a different lineup.
 SLOT_PATTERNS = {
     "company": ["D"],
-    "jobs": ["E", "G"],
-    "list": ["C"],
+    "jobs": ["J"],
+    "list": ["L"],
     "news": ["A", "H", "B", "F", "G"],
     "evergreen": ["E", "F", "B", "G", "H", "A"],
 }
@@ -1197,17 +1298,19 @@ HARD RULES: only facts you verified; exact dates/numbers; no made-up jobs, pay, 
 page) beat media. She is not an agent: never promise a job or visa."""
 
 
-EXAMPLE_COMPANY = """Canada lo IT jobs kosam chustunnara? Okta massive ga hire chestundi! Official careers site lo Toronto lo 40-50+ tech & product roles active ga unnai. Packages $114K nunchi $231K CAD varaku - ante almost 74 LPA nunchi 1.5 Crore! Mundu nannu follow ayyi 'OKTA' ani comment cheyandi - official apply link mee DM ki pampistanu!
-Roles enti ante:
-* Senior Full-Stack Engineer
-* Senior Platform Engineer (Auth0)
-* Senior Product Designer
-* Senior Product Manager (Auth0 AI)
-* Mariyu chala Senior Software Engineer openings!
-Ee roles anni Toronto, Ontario lo hybrid leda on-site lo unnai. Ivi experienced professionals kosam - freshers ki kaadu.
-Important: Postings lo visa sponsorship gurinchi emi cheppaledu. So Canada lo already valid Work Permit, PGWP, leda PR unna vallaki best chance! India nunchi apply cheyalanukunte, mundu posting lo unna work authorization rules okasari check chesukondi.
-Gurthunchukondi, ee jobs kosam evaru dabbulu adigina okka rupayi kuda ivvakandi - official Okta careers site lo matrame free ga apply cheyandi!
-Canada lo IT jobs kosam chustunna mee friends ki ee video share cheyandi, and genuine Canada jobs kosam @kranthi.in.canada ni follow avvandi!"""
+EXAMPLE_COMPANY = """NVIDIA lo Summer 2027 internships ki per hour $69 CAD varaku pay chesthunnaru, ante full-time ga nelaki almost $10,000+ CAD!
+"NVIDIA" ani comment cheyandi, ela apply cheyalo complete details mee DM ki share chestanu.
+
+Kani best part enti ante, interns ey kakunda Canada mariyu India lo chala full-time tech jobs kuda open ga unnai.
+Okka Toronto lone 18 active roles unnai: Senior Solutions Architect AI, Manager Performance Engineering, Deep Learning interns lanti positions.
+Ee roles ki pay $125,000 nunchi $280,000 CAD varaku undi, ante mana currency lo almost 81 Lakhs nunchi 1.8 Crore per year!
+Canada lo already Work Permit, PGWP leda PR unna vallaki idi golden chance. Postings lo visa sponsorship gurinchi emi cheppaledu, so India nunchi apply chese mundu posting okasari check chesukondi.
+College lo chaduvuthunna students ki Summer 2027 internships kuda unnai.
+India lo kuda Bengaluru, Pune, Hyderabad, Mumbai lo 200+ roles open ga unnai, Inventory Controller nunchi engineering roles varaku.
+Ee jobs anni, pay details mariyu official apply links kalipi oka PDF ready chesanu.
+"NVIDIA" ani comment cheyandi, PDF direct ga mee DM ki pampisthanu.
+Evaru dabbulu adigina ivvakandi, official NVIDIA careers site lo matrame apply cheyandi.
+Genuine Canada job updates kosam @kranthi.in.canada ni follow avvandi!"""
 
 EXAMPLE_JOBS = """Canada lo Job kosam chustunara? Ayithe Good News!
 Canadian work permit lekunda, India nunchi direct apply cheyagalige jobs list ready chesanu!
@@ -1459,15 +1562,8 @@ def main() -> None:
     log(f"[START] {NOW_IST.isoformat()} | window {HOURS} h")
     theme = todays_theme()
     log(f"[THEME] today's Job Bank theme: {theme['name']}")
-    kind = "IT" if theme["name"].startswith("IT") else "Non-IT"
-    news = safe(collect_news, default=[]) or []
-    videos = safe(collect_youtube, default=[]) or []
-    stories = safe(rank_stories, news, videos, default=[]) or []
+    kind = "IT" if theme["name"] in ("IT", "BTech / Engineering") else "Non-IT"
     jobs_india, jobs_canada = safe(collect_jobs, [(w, kind) for w in theme["searches"]], default=([], [])) or ([], [])
-
-    def ctx(st: dict[str, Any]) -> str:
-        return ("Headlines covering this story:\n" + "\n".join(st.get("refs", [])) + "\n"
-                + "\n".join(f"YouTube: {v['title']} - {v['description']}" for v in st.get("yt", [])[:2]))
 
     used: set[str] = set()  # patterns already used today: every script gets a different one
     slots: list[tuple[str, dict[str, Any] | None, list[str]]] = []
@@ -1482,15 +1578,15 @@ def main() -> None:
     else:
         slots.append(("Trending company hiring", None, []))
 
-    # 2) Job Bank: ONE job theme per day (Healthcare, IT, Caregiver, Trades, ...) - E (top-3) / G (myth-bust)
+    # 2) Job Bank: ONE job theme per day (BTech, Healthcare, Bank, IT, ...) - Pattern J (user's reel DgQey4dh9z6)
     p = pick_pattern("jobs", used, salt=1)
-    picks = india_jobs_pick(jobs_india, 3)
+    picks = india_jobs_pick(jobs_india, 3, by_pay=theme.get("sort") == "pay")
     theme_line = (f"TODAY'S THEME: {theme['name']} jobs in Canada (every job below is a {theme['name']} job; the hook "
                   f"must name the theme, e.g. 'Canada lo {theme['name']} jobs kosam chustunara?'). "
                   f"Comment keyword: {theme['kw']}.\n")
     if picks:
         lab = f"{theme['name']} jobs in Canada - apply from India (no work permit needed to apply)"
-        s = write_script("jobs", theme_line + india_jobs_topic(picks), example=EXAMPLE_JOBS if p == "E" else "", pattern=p)
+        s = write_script("jobs", theme_line + india_jobs_topic(picks), example=EXAMPLE_JOBS, pattern=p)
         slots.append((f"{lab} | {pattern_label(p)}", s, [x["link"] for x in picks]))
     elif jobs_canada:
         lab = f"{theme['name']} jobs for PGWP / PR / work-permit holders"
@@ -1500,11 +1596,11 @@ def main() -> None:
         used.discard(p)
         slots.append((f"{theme['name']} jobs", None, []))
 
-    # 3) TOP 10-100 companies actively hiring for tech jobs in Canada (official boards) - Pattern C
+    # 3) TOP 10-100 companies actively hiring for tech jobs in Canada (official boards) - Pattern L (reel DfizOyWOR_z)
     hiring = safe(tech_hiring_list, default=[]) or []
     if len(hiring) >= 10:
         p = pick_pattern("list", used)
-        s = write_script("jobs", list_topic(hiring), pattern=p)
+        s = write_script("jobs", list_topic(hiring), example=EXAMPLE_LIST, pattern=p)
         if s is not None:
             s["official_links_to_dm"] = [c["careers"] for c in hiring]
         slots.append((f"Top {len(hiring)} companies hiring for tech jobs in Canada | {pattern_label(p)}", s,
@@ -1512,29 +1608,11 @@ def main() -> None:
     else:
         slots.append(("Top companies hiring for tech jobs in Canada", None, []))
 
-    # 4) immigration: the day's biggest immigration / overseas-Indians story (evergreen explainer if none)
-    if stories:
-        st = stories[0]
-        p = pick_pattern("news", used, salt=2)
-        topic = f"STORY ({st.get('pattern', 'none')}): {st['headline']}. {st.get('what_happened', '')}"
-        s = write_script("Immigration / overseas news", topic, ctx(st), pattern=p)
-        slots.append((f"Immigration: {st['headline'][:70]} | {pattern_label(p)}", s, st.get("links", []) or st.get("refs", [])))
-    else:
-        ev = evergreen_pick(used)
-        if ev:
-            item, text, p = ev
-            s = write_script("evergreen", evergreen_topic(item), text, pattern=p)
-            if s and not s.get("official_links_to_dm"):
-                s["official_links_to_dm"] = item["urls"]
-            slots.append((f"Immigration explainer: {item['topic'][:70]} | {pattern_label(p)}", s, item["urls"]))
-        else:
-            slots.append(("Immigration", None, []))
-
     lineup = ", ".join(f"{(s or {}).get('pattern') or '-'}" for _, s, _ in slots)
     log(f"[SCRIPTS] {len(slots)} scripts, patterns today: {lineup}")
     text = ("==================================================\n"
             f"CANADA-INDIA DAILY — {NOW_IST.strftime('%d %b %Y, %I:%M %p IST')}\n"
-            f"{len(slots)} scripts: trending company | {theme['name']} jobs | top tech companies list | immigration "
+            f"{len(slots)} scripts: trending company | {theme['name']} jobs | top tech companies list "
             f"(patterns: {lineup})\n"
             "==================================================\n\n"
             + "".join(script_block(i, lab, s, links) for i, (lab, s, links) in enumerate(slots, 1))
@@ -1548,12 +1626,12 @@ def main() -> None:
                          for i, c in enumerate(hiring, 1)) + "\n" if hiring else "")
             + jobs_block(f"{theme['name'].upper()} JOBS OPEN TO INDIANS FROM INDIA", jobs_india)
             + jobs_block(f"{theme['name'].upper()} JOBS FOR PEOPLE IN CANADA (PGWP / PR / WORK PERMIT)", jobs_canada)
-            + stories_block(stories) + "\n")
+            + "\n")
     safe(write_doc, google_creds(), text)
     safe(send_email, [f"<b>Script {i} ({lab}):</b> {(s or {}).get('title', 'nothing strong today')}"
                       for i, (lab, s, _) in enumerate(slots, 1)]
          + [f"Trending company: {spot['company'] if spot else '-'}. Theme: {theme['name']}. Tech companies listed: "
-            f"{len(hiring)}. Stories tracked: {len(stories)}."])
+            f"{len(hiring)}."])
     log("[DONE]")
 
 

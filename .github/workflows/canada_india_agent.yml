@@ -1,4 +1,4 @@
-name: Canada-India Daily Agent (4 scripts by ~6 PM IST)
+name: Canada-India Daily Agent (3 scripts by ~6 PM IST)
 run-name: ${{ (github.event_name == 'schedule' || inputs.daily == 'true') && 'Daily run' || 'Manual test' }}
 
 # GitHub's schedule can be late, so it fires at 17:30 IST with two backups.
@@ -20,7 +20,7 @@ on:
         required: false
         default: ""
       job_theme:
-        description: "Script 2 theme (Healthcare, IT, Caregiver, Trades, Truck, Food, Farm, Warehouse, Office). Empty = today's rotation"
+        description: "Script 2 theme (BTech, Healthcare, Bank, IT, Caregiver, Doctors, Tier-1). Empty = today's rotation"
         required: false
         default: ""
 
