@@ -119,6 +119,11 @@ YT_CREATORS = {
 }
 # Daily YouTube search for more big AI / tech creators (last 3 days, most viewed).
 YT_DISCOVERY_QUERIES = ["AI news", "tech news this week", "new AI model", "AI tools update"]
+YT_DISCOVERY_MAX = env_int("YT_DISCOVERY_MAX", 15)
+NEWS_NETWORKS = re.compile(
+    r"(?i)(cnn|bbc|fox|nbc|abc|cbs|msnbc|reuters|bloomberg|cnbc|al jazeera|sky news|wion|ndtv|india today|"
+    r"aaj tak|times of india|republic|zee|abp|tv9|ntv|sakshi|etv|news18|hindustan times|firstpost|dw news|"
+    r"france 24|wsj|podcast|news channel|news|tv|clips|jornalismo|business|network|stock|market|politic)")
 
 # 30+ big tech / AI news sites and official blogs (all tested 02-Dec-2026).
 NEWS_FEEDS = [
@@ -201,7 +206,8 @@ def discover_gemini_models() -> list[str]:
 
 
 GEMINI_MODELS = discover_gemini_models()
-GOOD_MODELS = [m for m in GEMINI_MODELS if "lite" not in m] or GEMINI_MODELS   # lite models research badly
+# lite models research badly: used only as the LAST fallback when the good ones are out of quota
+GOOD_MODELS = [m for m in GEMINI_MODELS if "lite" not in m] + [m for m in GEMINI_MODELS if "lite" in m]
 
 
 def call_gemini(prompt: Any, want_json: bool = True, search: bool = False, models: list[str] | None = None,
@@ -224,7 +230,10 @@ def call_gemini(prompt: Any, want_json: bool = True, search: bool = False, model
             except Exception as exc:
                 last_err = exc
                 log(f"[GEMINI WARN] {model_name} try {attempt + 1}: {str(exc)[:160]}")
-                time.sleep(4)
+                msg = str(exc)
+                if "404" in msg or "NOT_FOUND" in msg:
+                    break                                   # model gone: next model
+                time.sleep(25 if ("429" in msg or "503" in msg) else 4)   # busy / per-minute limit: wait
     raise RuntimeError(f"All Gemini models failed: {last_err}")
 
 
@@ -331,9 +340,10 @@ def discover_channels() -> dict[str, str]:
         try:
             data = yt_get("search", {"part": "snippet", "type": "video", "order": "viewCount", "maxResults": 25,
                                      "publishedAfter": after, "q": q, "relevanceLanguage": "en",
-                                     "videoDuration": "medium"})
+                                     "videoDuration": "medium", "videoCategoryId": "28"})   # Science & Technology
             for it in data.get("items", []):
-                found[it["snippet"]["channelId"]] = it["snippet"]["channelTitle"]
+                if not NEWS_NETWORKS.search(it["snippet"]["channelTitle"]):
+                    found.setdefault(it["snippet"]["channelId"], it["snippet"]["channelTitle"])
         except Exception as exc:
             log(f"[YT SEARCH WARN] {q}: {exc}")
             if "quota" in str(exc).lower():
@@ -345,7 +355,7 @@ def discover_channels() -> dict[str, str]:
     for i in range(0, len(ids), 50):
         data = yt_get("channels", {"part": "statistics", "id": ",".join(ids[i:i + 50])})
         for it in data.get("items", []):
-            if int(it.get("statistics", {}).get("subscriberCount", 0)) >= YT_DISCOVERY_MIN_SUBS:
+            if int(it.get("statistics", {}).get("subscriberCount", 0)) >= YT_DISCOVERY_MIN_SUBS and len(big) < YT_DISCOVERY_MAX:
                 big[it["id"]] = found[it["id"]]
     log(f"[YT] daily search found {len(found)} channels, {len(big)} with {YT_DISCOVERY_MIN_SUBS:,}+ subs")
     return big
@@ -428,7 +438,8 @@ def collect_creator_videos(creds) -> tuple[list[dict[str, Any]], int]:
 
 def pick_creator_topic(videos: list[dict[str, Any]], recent_titles: list[str]) -> list[dict[str, Any]]:
     """Group videos by topic; the topic most creators talk about (with at least one strong video) wins."""
-    payload = [{"id": v["id"], "channel": v["channel"], "title": v["title"], "desc": v["description"][:200],
+    videos = sorted(videos, key=lambda v: (v["strong"], v["perf"]), reverse=True)[:80]
+    payload = [{"id": v["id"], "channel": v["channel"], "title": v["title"], "desc": v["description"][:150],
                 "views": v["views"], "perf": v["perf"], "strong": v["strong"], "hours": v["hours_live"]}
                for v in videos]
     prompt = f"""You are the news editor of Dhairyam.tech (Telugu tech page, India).
