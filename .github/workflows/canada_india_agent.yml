@@ -1,4 +1,4 @@
-name: Canada-India Daily Agent (5 scripts by ~6 PM IST)
+name: Canada-India Daily Agent (4 scripts by ~6 PM IST)
 run-name: ${{ (github.event_name == 'schedule' || inputs.daily == 'true') && 'Daily run' || 'Manual test' }}
 
 # GitHub's schedule can be late, so it fires at 17:30 IST with two backups.
@@ -15,6 +15,14 @@ on:
         description: "true = counts as today's daily run"
         required: false
         default: "false"
+      trend_company:
+        description: "Script 1 company (e.g. Nvidia). Empty = most trending famous company"
+        required: false
+        default: ""
+      job_theme:
+        description: "Script 2 theme (Healthcare, IT, Caregiver, Trades, Truck, Food, Farm, Warehouse, Office). Empty = today's rotation"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -69,6 +77,8 @@ jobs:
           CANADA_DOC_ID: ${{ vars.CANADA_DOC_ID }}
           CANADA_HOURS: ${{ vars.CANADA_HOURS }}
           GEMINI_MODELS: ${{ vars.GEMINI_MODELS }}
+          TREND_COMPANY: ${{ inputs.trend_company }}
+          JOB_THEME: ${{ inputs.job_theme }}
         run: python canada_agent.py
 
       - name: Save used-company history (so no company repeats)

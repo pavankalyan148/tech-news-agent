@@ -11,12 +11,13 @@ Every day it collects the last 24 h of:
      and postings open to people already in Canada on a PGWP, PR or work permit. IT + non-IT,
      freshers first. Each posting page is checked for "who can apply" and LMIA status.
 
-Then it writes 5 scripts (Telugu in English letters), each in a DIFFERENT format copied from one of
-kranthi.in.canada's most-viewed educational reels (VIRAL_PATTERNS A-H, rotated daily):
-  Script 1 = one new company hiring IT roles in Canada (+ India)      - Pattern D
-  Script 2 = Job Bank jobs Indians can apply for from India            - E / C / G
-  Script 3-4 = the day's two biggest immigration / overseas stories    - A / H / B / F / G
-  Script 5 = an evergreen explainer from an official page (Super Visa, PGWP, PR pilots, scams...)
+Then it writes 4 scripts (Telugu in English letters), each in a DIFFERENT format copied from one of
+kranthi.in.canada's most-viewed educational reels (VIRAL_PATTERNS A-H) (user rules 2026-12-02):
+  Script 1 = ONE FAMOUS company trending on the internet, hiring in Canada + India (Nvidia, Salesforce...)
+             from its official careers site (FAMOUS; TREND_COMPANY forces one; no repeat for 21 days) - D
+  Script 2 = Job Bank jobs, ONE THEME per day (JOB_THEMES: Healthcare, IT, Caregiver, Trades, Drivers...) - E / G
+  Script 3 = Top 10-100 companies actively hiring for tech jobs in Canada (official boards, counted today) - C
+  Script 4 = the day's biggest immigration / overseas story (evergreen official-page explainer if none) - A/H/B/F/G
 
 OUTPUT: Google Doc (today's 5 scripts, then every story + job with links) and
 a Gmail summary. Uses the same secrets as the tech-news agent, plus CANADA_DOC_ID.
@@ -405,11 +406,11 @@ def jobbank_details(job: dict[str, Any]) -> None:
         job["who_can_apply"] = "Citizens / PR only"
 
 
-def collect_jobs_window(days: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def collect_jobs_window(days: int, searches: list[tuple[str, str]] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Returns (jobs open to Indians in India, jobs for PGWP / PR / work-permit holders)."""
     seen: set[str] = set()
     pool: list[dict[str, Any]] = []
-    for words, kind in JOB_SEARCHES:
+    for words, kind in (searches or JOB_SEARCHES):
         try:
             for j in jobbank_feed(words, kind, days):
                 key = f"{j['company']}|{j['role']}|{j['location']}".lower()
@@ -455,12 +456,12 @@ def collect_jobs_window(days: int) -> tuple[list[dict[str, Any]], list[dict[str,
     return abroad, in_canada
 
 
-def collect_jobs() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def collect_jobs(searches: list[tuple[str, str]] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Newest first (2 days). Too few? Widen to postings from the last 14 days: Job Bank only lists
     postings that are still open, so these can still be applied to today and after."""
-    abroad, in_canada = collect_jobs_window(2)
+    abroad, in_canada = collect_jobs_window(2, searches)
     if len(abroad) < 4 or len(in_canada) < 4:
-        more_abroad, more_canada = collect_jobs_window(14)
+        more_abroad, more_canada = collect_jobs_window(14, searches)
         have = {j["link"] for j in abroad + in_canada}
         abroad += [j for j in more_abroad if j["link"] not in have][:10 - len(abroad)]
         in_canada += [j for j in more_canada if j["link"] not in have][:10 - len(in_canada)]
@@ -573,6 +574,281 @@ def _plain(x: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", x or ""))).strip()
 
 
+# =============================================================================
+# 4c. SCRIPT 1: ONE FAMOUS COMPANY THAT IS TRENDING ON THE INTERNET, hiring in Canada + India
+# =============================================================================
+IN_CITIES = ("india", "bengaluru", "bangalore", "hyderabad", "pune", "chennai", "gurgaon", "gurugram", "noida",
+             "mumbai", "new delhi", "delhi", "kolkata", "ahmedabad", "kochi", "trivandrum", "coimbatore")
+
+
+def _is_india(loc: str) -> bool:
+    low = loc.lower()
+    return any(c in low for c in IN_CITIES)
+
+
+def _wd_post(base: str, body: dict[str, Any]) -> dict[str, Any]:
+    for wait in (0, 6, 15, 30):
+        time.sleep(wait)
+        r = requests.post(base + "/jobs", json=body, headers={**UA, "Content-Type": "application/json",
+                                                               "Accept": "application/json"}, timeout=30)
+        if r.status_code == 200:
+            return r.json()
+    raise RuntimeError(f"Workday {r.status_code}")
+
+
+def _wd_get(url: str) -> dict[str, Any]:
+    for wait in (0, 5, 12):
+        time.sleep(wait)
+        r = requests.get(url, headers={**UA, "Accept": "application/json"}, timeout=30)
+        if r.status_code == 200:
+            return r.json()
+    raise RuntimeError(f"Workday {r.status_code}")
+
+
+def workday_jobs(host: str, tenant: str, site: str, where: str, max_detail: int = 25) -> list[dict[str, Any]]:
+    """Official Workday career site. where = 'canada' or 'india'. Every posting page is opened to confirm the
+    location and read the date + description (pay range is in the description for Canada roles)."""
+    base = f"https://{host}/wday/cxs/{tenant}/{site}"
+    check = _is_canada if where == "canada" else _is_india
+    words = ["Canada"] if where == "canada" else ["India"]
+    posts: list[dict[str, Any]] = []
+    for w in words:
+        for off in (0, 20):
+            d = _wd_post(base, {"appliedFacets": {}, "limit": 20, "offset": off, "searchText": w})
+            posts += d.get("jobPostings", [])
+            if len(d.get("jobPostings", [])) < 20:
+                break
+    out, seen = [], set()
+    for p in posts:
+        if len(out) >= max_detail or p.get("externalPath") in seen:
+            continue
+        seen.add(p.get("externalPath"))
+        try:
+            x = _wd_get(base + p["externalPath"]).get("jobPostingInfo", {})
+            time.sleep(0.6)
+        except Exception as exc:
+            log(f"[WORKDAY WARN] {p.get('title')}: {exc}")
+            continue
+        locs = [x.get("location", "")] + list(x.get("additionalLocations") or [])
+        mine = [l for l in locs if check(l)]
+        if not mine:
+            continue
+        try:
+            dt = datetime.fromisoformat(x["startDate"]).replace(tzinfo=timezone.utc)
+        except Exception:
+            dt = None
+        if dt and (NOW_UTC - dt) > timedelta(days=60):
+            continue
+        out.append({"role": x.get("title", p.get("title", "")), "location": " / ".join(mine),
+                    "posted": dt.strftime("%d %b") if dt else p.get("postedOn", ""),
+                    "link": x.get("externalUrl") or f"https://{host}/{site}{p['externalPath']}",
+                    "text": _plain(x.get("jobDescription", ""))})
+    return out
+
+
+def greenhouse_where(slug: str, where: str) -> list[dict[str, Any]]:
+    data = requests.get(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true", headers=UA, timeout=40).json()
+    check = _is_canada if where == "canada" else _is_india
+    out = []
+    for j in data.get("jobs", []):
+        loc = (j.get("location") or {}).get("name", "")
+        dt = datetime.fromisoformat(j["updated_at"]) if j.get("updated_at") else None
+        if check(loc) and dt and (NOW_UTC - dt) <= timedelta(days=45):
+            out.append({"role": j["title"], "location": loc, "posted": dt.strftime("%d %b"), "link": j["absolute_url"],
+                        "text": _plain(html.unescape(j.get("content", "")))})
+    return out
+
+
+def ashby_where(slug: str, where: str) -> list[dict[str, Any]]:
+    data = requests.get(f"https://api.ashbyhq.com/posting-api/job-board/{slug}?includeCompensation=true",
+                        headers=UA, timeout=40).json()
+    check = _is_canada if where == "canada" else _is_india
+    out = []
+    for j in data.get("jobs", []):
+        loc = j.get("location", "") + " " + " ".join(str(s.get("location", "")) for s in j.get("secondaryLocations") or [])
+        dt = datetime.fromisoformat(j["publishedAt"]) if j.get("publishedAt") else None
+        if check(loc) and dt and (NOW_UTC - dt) <= timedelta(days=45):
+            comp = (j.get("compensation") or {}).get("compensationTierSummary", "") or ""
+            out.append({"role": j["title"], "location": loc.strip(), "posted": dt.strftime("%d %b"), "link": j["jobUrl"],
+                        "remote": j.get("isRemote"), "workplace": j.get("workplaceType", ""),
+                        "text": _plain(j.get("descriptionPlain", "")) + " " + comp})
+    return out
+
+
+# Famous companies people talk about online, each with an OFFICIAL careers API that lists Canada + India roles.
+# kind: wd = Workday (host, tenant, site) | gh = Greenhouse | ab = Ashby | amazon
+FAMOUS = {
+    "Nvidia": ("wd", ("nvidia.wd5.myworkdayjobs.com", "nvidia", "NVIDIAExternalCareerSite"),
+               "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite"),
+    "Salesforce": ("wd", ("salesforce.wd12.myworkdayjobs.com", "salesforce", "External_Career_Site"),
+                   "https://salesforce.wd12.myworkdayjobs.com/External_Career_Site"),
+    "Intel": ("wd", ("intel.wd1.myworkdayjobs.com", "intel", "External"), "https://intel.wd1.myworkdayjobs.com/External"),
+    "HP": ("wd", ("hp.wd5.myworkdayjobs.com", "hp", "ExternalCareerSite"), "https://hp.wd5.myworkdayjobs.com/ExternalCareerSite"),
+    "Amazon": ("amazon", None, "https://www.amazon.jobs/en/search?country=CAN"),
+    "OpenAI": ("ab", "openai", "https://jobs.ashbyhq.com/openai"),
+    "Snowflake": ("ab", "snowflake", "https://jobs.ashbyhq.com/snowflake"),
+    "Anthropic": ("gh", "anthropic", "https://job-boards.greenhouse.io/anthropic"),
+    "MongoDB": ("gh", "mongodb", "https://job-boards.greenhouse.io/mongodb"),
+    "Airbnb": ("gh", "airbnb", "https://job-boards.greenhouse.io/airbnb"),
+    "Stripe": ("gh", "stripe", "https://job-boards.greenhouse.io/stripe"),
+    "Databricks": ("gh", "databricks", "https://job-boards.greenhouse.io/databricks"),
+    "Coinbase": ("gh", "coinbase", "https://job-boards.greenhouse.io/coinbase"),
+    "Zscaler": ("gh", "zscaler", "https://job-boards.greenhouse.io/zscaler"),
+    "Twilio": ("gh", "twilio", "https://job-boards.greenhouse.io/twilio"),
+    "Elastic": ("gh", "elastic", "https://job-boards.greenhouse.io/elastic"),
+    "Toast": ("gh", "toast", "https://job-boards.greenhouse.io/toast"),
+    "Pinterest": ("gh", "pinterest", "https://job-boards.greenhouse.io/pinterest"),
+    "Reddit": ("gh", "reddit", "https://job-boards.greenhouse.io/reddit"),
+}
+TREND_REPEAT_DAYS = 21  # a famous company comes back only after this many days
+
+
+def famous_jobs(name: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    kind, ref, _ = FAMOUS[name]
+    if kind == "wd":
+        return workday_jobs(*ref, "canada"), workday_jobs(*ref, "india")
+    if kind == "amazon":
+        return amazon_jobs("CAN"), amazon_jobs("IND", {"base_query": "SDE"})
+    fn = greenhouse_where if kind == "gh" else ashby_where
+    return fn(ref, "canada"), fn(ref, "india")
+
+
+def news_buzz(name: str) -> tuple[int, list[str]]:
+    """How much the internet is talking about the company right now (Google News, India + Canada, last 48 h)."""
+    titles: list[str] = []
+    for hl, gl, ceid in NEWS_REGIONS:
+        q = requests.utils.quote(f'"{name}" when:2d')
+        try:
+            for e in feedparser.parse(f"https://news.google.com/rss/search?q={q}&hl={hl}&gl={gl}&ceid={ceid}").entries:
+                t = re.sub(r"\s+-\s+[^-]+$", "", e.get("title", "")).strip()
+                if t and t not in titles:
+                    titles.append(t)
+        except Exception as exc:
+            log(f"[TREND WARN] {name}: {exc}")
+    hiring = [t for t in titles if re.search(r"(?i)hir|job|recruit|careers|office|expan|campus|layoff", t)]
+    return len(titles) + 3 * len(hiring), (hiring + [t for t in titles if t not in hiring])[:8]
+
+
+def load_trending() -> list[dict[str, str]]:
+    try:
+        return json.load(open(USED_FILE, encoding="utf-8")).get("trending", [])
+    except Exception:
+        return []
+
+
+def trending_company() -> dict[str, Any] | None:
+    """Script 1: the famous company the internet is talking about most today that has official job postings in
+    Canada (and India). TREND_COMPANY (workflow input) forces one. No repeat within TREND_REPEAT_DAYS days."""
+    forced = (os.getenv("TREND_COMPANY") or "").strip()
+    recent = {t["company"].lower() for t in load_trending()
+              if (NOW_IST.date() - datetime.strptime(t["date"], "%Y-%m-%d").date()).days < TREND_REPEAT_DAYS}
+    names = [n for n in FAMOUS if n.lower() == forced.lower()] if forced else [n for n in FAMOUS if n.lower() not in recent]
+    if forced and not names:
+        log(f"[TREND] '{forced}' is not in FAMOUS - picking by buzz instead")
+        names = [n for n in FAMOUS if n.lower() not in recent]
+    buzz = {n: news_buzz(n) for n in names}
+    order = sorted(names, key=lambda n: -buzz[n][0])
+    log("[TREND] buzz: " + ", ".join(f"{n} {buzz[n][0]}" for n in order))
+    for name in order[:6]:
+        try:
+            ca, ind = famous_jobs(name)
+        except Exception as exc:
+            log(f"[TREND WARN] {name} jobs: {exc}")
+            continue
+        log(f"[TREND] {name}: {len(ca)} Canada roles, {len(ind)} India roles")
+        if ca:
+            data = json.load(open(USED_FILE, encoding="utf-8")) if os.path.exists(USED_FILE) else {"used": []}
+            data.setdefault("trending", []).append({"company": name, "date": NOW_IST.strftime("%Y-%m-%d")})
+            with open(USED_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=1, ensure_ascii=False)
+            return {"company": name, "canada": ca, "india": ind, "careers": FAMOUS[name][2],
+                    "buzz": buzz[name][1], "trending": True}
+    return None
+
+
+# =============================================================================
+# 4d. SCRIPT 3: TOP 10-100 COMPANIES ACTIVELY HIRING FOR TECH JOBS IN CANADA (official boards)
+# =============================================================================
+GREENHOUSE.update({"MongoDB": "mongodb", "Elastic": "elastic", "Tailscale": "tailscale", "Asana": "asana",
+                   "Mozilla": "mozilla", "Toast": "toast", "Airbnb": "airbnb", "Carta": "carta", "Scale AI": "scaleai",
+                   "Twilio": "twilio", "Verkada": "verkada", "Gusto": "gusto", "Zscaler": "zscaler", "Anthropic": "anthropic",
+                   "AppLovin": "applovin", "Datadog": "datadog", "Roku": "roku", "Flexport": "flexport"})
+
+
+def tech_hiring_list() -> list[dict[str, Any]]:
+    """Every company on our official-board list with Canada tech roles posted in the last COMPANY_DAYS days."""
+    sources = ([("Amazon", "amazon", "")] + [(n, "gh", s) for n, s in GREENHOUSE.items()]
+               + [(n, "ab", s) for n, s in ASHBY.items()] + [(n, "lv", s) for n, s in LEVER.items()])
+    careers = {"gh": "https://job-boards.greenhouse.io/{}", "ab": "https://jobs.ashbyhq.com/{}",
+               "lv": "https://jobs.lever.co/{}", "amazon": "https://www.amazon.jobs/en/search?country=CAN"}
+    found: list[dict[str, Any]] = []
+    for name, kind, slug in sources:
+        try:
+            jobs = (amazon_jobs("CAN") if kind == "amazon"
+                    else {"gh": greenhouse_jobs, "ab": ashby_jobs, "lv": lever_jobs}[kind](slug))
+        except Exception as exc:
+            log(f"[LIST WARN] {name}: {exc}")
+            continue
+        if jobs:
+            cities: dict[str, int] = {}
+            for j in jobs:
+                for c in re.findall(r"(Toronto|Vancouver|Montreal|Ottawa|Calgary|Waterloo|Edmonton|Burnaby|Mississauga|"
+                                    r"Halifax|Winnipeg|Kitchener|Oakville|Markham|Victoria|Remote)", j["location"], re.I):
+                    cities[c.title()] = cities.get(c.title(), 0) + 1
+            found.append({"company": name, "count": len(jobs), "careers": careers[kind].format(slug), "jobs": jobs,
+                          "cities": [k for k, _ in sorted(cities.items(), key=lambda x: -x[1])][:3],
+                          "roles": [j["role"] for j in jobs[:3]]})
+    found.sort(key=lambda c: -c["count"])
+    log(f"[LIST] {len(found)} companies with Canada tech roles in the last {COMPANY_DAYS} days")
+    return found[:100]
+
+
+def list_topic(found: list[dict[str, Any]]) -> str:
+    n = len(found)
+    rows = "\n".join(f"{i}) {c['company']}: {c['count']} Canada tech roles | cities: {', '.join(c['cities']) or 'see site'}"
+                     f" | e.g. {'; '.join(c['roles'][:2])} | {c['careers']}" for i, c in enumerate(found, 1))
+    return (f"TOP {n} COMPANIES ACTIVELY HIRING FOR TECH JOBS IN CANADA - {NOW_IST.strftime('%B %Y')}. Counted today "
+            f"from each company's OFFICIAL careers board (roles posted in the last {COMPANY_DAYS} days). Say the list "
+            f"has exactly {n} companies (round DOWN for a hook, e.g. '{max(10, n // 10 * 10)}+'). Name the top 5 with "
+            f"their role counts + cities. These are for people who can work in Canada (PGWP / work permit / PR); "
+            f"visa sponsorship is NOT stated in this data, so say 'sponsorship posting lo check cheyandi'. "
+            f"Comment keyword: LIST.\n{rows}")
+
+
+# =============================================================================
+# 4e. SCRIPT 2: ONE JOB THEME PER DAY (Job Bank)
+# =============================================================================
+JOB_THEMES = [  # rotates daily, starting 02 Dec 2026 with Healthcare
+    {"name": "Healthcare", "kw": "HEALTH", "searches": ["registered nurse", "personal support worker", "nurse aide",
+     "licensed practical nurse", "health care aide", "medical laboratory", "pharmacy assistant"]},
+    {"name": "IT / Tech", "kw": "IT", "searches": ["software developer", "programmer", "data analyst", "web developer",
+     "IT support", "QA tester", "cloud engineer", "database", "network technician"]},
+    {"name": "Caregiver / Home Child Care", "kw": "CARE", "searches": ["home child care provider", "caregiver",
+     "nanny", "home support worker", "babysitter", "live-in caregiver"]},
+    {"name": "Skilled Trades", "kw": "TRADES", "searches": ["welder", "electrician", "carpenter", "plumber",
+     "heavy duty mechanic", "automotive technician", "millwright"]},
+    {"name": "Truck Driver / Transport", "kw": "DRIVER", "searches": ["truck driver", "long haul driver",
+     "delivery driver", "bus driver", "forklift operator"]},
+    {"name": "Food Service / Hospitality", "kw": "FOOD", "searches": ["cook", "food service supervisor", "baker",
+     "chef", "restaurant manager", "hotel front desk", "housekeeping"]},
+    {"name": "Farm / Agriculture", "kw": "FARM", "searches": ["farm worker", "general farm worker", "greenhouse worker",
+     "harvesting labourer", "livestock worker", "nursery worker"]},
+    {"name": "Warehouse / Retail / Customer Service", "kw": "JOB", "searches": ["warehouse", "retail supervisor",
+     "customer service", "cashier supervisor", "store supervisor", "material handler"]},
+    {"name": "Office / Accounting", "kw": "OFFICE", "searches": ["accounting", "bookkeeper", "administrative assistant",
+     "payroll", "office manager", "financial analyst"]},
+]
+THEME_START = datetime(2026, 12, 2).toordinal()
+
+
+def todays_theme() -> dict[str, Any]:
+    forced = (os.getenv("JOB_THEME") or "").strip().lower()
+    for t in JOB_THEMES:
+        if forced and forced in t["name"].lower():
+            return t
+    return JOB_THEMES[(NOW_IST.toordinal() - THEME_START) % len(JOB_THEMES)]
+
+
 _RATE: list[float] = []
 
 
@@ -593,6 +869,7 @@ def lpa(cad_per_year: float) -> str:
 
 
 PAY_RE = re.compile(r"(?:CA)?\$\s?([\d,]{5,9})(?:\.\d+)?\s*(?:-|–|—|to)\s*(?:CA)?\$?\s?([\d,]{5,9})(?:\.\d+)?\s*(CAD|USD)?", re.I)
+PAY_RE2 = re.compile(r"([\d,]{5,9})(?:\.\d+)?\s*CAD\s*(?:-|–|—|to)\s*\$?([\d,]{5,9})(?:\.\d+)?\s*(CAD)", re.I)
 SPONSOR_NO = re.compile(r"(?i)(not|unable to|cannot|can't|won't|will not|do not|does not)\s+(be\s+able\s+to\s+)?"
                         r"(provide|offer|support|sponsor)\w*\s+(visa|immigration|work permit|sponsorship)"
                         r"|sponsorship\s+(is\s+)?not\s+(available|offered|provided)|no\s+(visa\s+)?sponsorship"
@@ -613,7 +890,8 @@ def company_facts(c: dict[str, Any]) -> dict[str, Any]:
     cities: dict[str, int] = {}
     for j in jobs:
         t = j.get("text", "")
-        pays = [(int(a.replace(",", "")), int(b.replace(",", "")), (cur or "").upper()) for a, b, cur in PAY_RE.findall(t)]
+        pays = [(int(a.replace(",", "")), int(b.replace(",", "")), (cur or "").upper())
+                for a, b, cur in PAY_RE.findall(t) + PAY_RE2.findall(t)]
         pays = [x for x in pays if x[2] in ("CAD", "") and 30000 <= x[0] <= x[1] <= 600000]
         if pays:
             lows.append(pays[0][0]); highs.append(pays[0][1])
@@ -692,17 +970,32 @@ def company_topic(c: dict[str, Any]) -> str:
     f = company_facts(c)
     c["facts"] = f
     roles = "\n".join(f"- {j['role']} | {j['location']} | posted {j['posted']}" for j in c["canada"][:15])
-    ind = "\n".join(f"- {j['role']} | {j['location']} | posted {j['posted']} | {j['link']}" for j in c["india"][:6])
+    ind = "\n".join(f"- {j['role']} | {j['location']} | posted {j['posted']} | {j['link']}" for j in c["india"][:10])
     return (f"COMPANY: {c['company']} (official careers site: {c['careers']})\n"
             f"VERIFIED FACTS FROM THE OFFICIAL POSTINGS (use exactly these, nothing else):\n"
-            f"- Canada IT / tech roles posted in the last {COMPANY_DAYS} days: {f['count']}\n"
+            f"- Canada roles open on the official site: {f['count']}\n"
             f"- Cities: {', '.join(f'{k} ({v})' for k, v in f['cities']) or 'see postings'}\n"
             f"- Pay range: {f['pay_cad']}" + (f" = {f['pay_lpa']} (1 CAD = Rs {cad_inr():.0f})" if f["pay_lpa"] else "") + "\n"
             f"- Pay examples: {'; '.join(f['pay_examples']) or 'none listed'}\n"
             f"- Work mode: {f['work_mode']}\n"
             f"- Seniority: {f['seniority']}\n"
             f"- Visa sponsorship: {f['sponsorship']}\n"
-            f"ROLES:\n{roles}" + (f"\nINDIA ROLES (official):\n{ind}" if ind else ""))
+            f"ROLES:\n{roles}"
+            + (f"\nINDIA ROLES (official, {len(c['india'])} found; cities: {india_cities(c['india'])}):\n{ind}" if ind else
+               "\nINDIA: no India roles found on the official site today - do not invent any.")
+            + (f"\nWHY THE INTERNET IS TALKING ABOUT {c['company'].upper()} RIGHT NOW (today's headlines; use 1 line "
+               f"as hook context, only what these say):\n" + "\n".join(f"- {t}" for t in c.get("buzz", [])[:6])
+               if c.get("buzz") else ""))
+
+
+def india_cities(jobs: list[dict[str, Any]]) -> str:
+    cnt: dict[str, int] = {}
+    for j in jobs:
+        for city in re.findall(r"(Bengaluru|Bangalore|Hyderabad|Pune|Chennai|Gurgaon|Gurugram|Noida|Mumbai|Delhi|Kolkata)",
+                               j["location"], re.I):
+            k = "Bengaluru" if city.lower() == "bangalore" else city.title()
+            cnt[k] = cnt.get(k, 0) + 1
+    return ", ".join(f"{k} ({v})" for k, v in sorted(cnt.items(), key=lambda x: -x[1])) or "see postings"
 
 
 def india_jobs_pick(jobs: list[dict[str, Any]], n: int = 3) -> list[dict[str, Any]]:
@@ -828,7 +1121,8 @@ VIRAL_PATTERNS: dict[str, dict[str, str]] = {
 # in one run, so the five scripts always look different and consecutive days get a different lineup.
 SLOT_PATTERNS = {
     "company": ["D"],
-    "jobs": ["E", "C", "G"],
+    "jobs": ["E", "G"],
+    "list": ["C"],
     "news": ["A", "H", "B", "F", "G"],
     "evergreen": ["E", "F", "B", "G", "H", "A"],
 }
@@ -1128,10 +1422,13 @@ def send_email(lines: list[str]) -> None:
 # =============================================================================
 def main() -> None:
     log(f"[START] {NOW_IST.isoformat()} | window {HOURS} h")
+    theme = todays_theme()
+    log(f"[THEME] today's Job Bank theme: {theme['name']}")
+    kind = "IT" if theme["name"].startswith("IT") else "Non-IT"
     news = safe(collect_news, default=[]) or []
     videos = safe(collect_youtube, default=[]) or []
     stories = safe(rank_stories, news, videos, default=[]) or []
-    jobs_india, jobs_canada = safe(collect_jobs, default=([], [])) or ([], [])
+    jobs_india, jobs_canada = safe(collect_jobs, [(w, kind) for w in theme["searches"]], default=([], [])) or ([], [])
 
     def ctx(st: dict[str, Any]) -> str:
         return ("Headlines covering this story:\n" + "\n".join(st.get("refs", [])) + "\n"
@@ -1140,73 +1437,88 @@ def main() -> None:
     used: set[str] = set()  # patterns already used today: every script gets a different one
     slots: list[tuple[str, dict[str, Any] | None, list[str]]] = []
 
-    # 1) ONE new company hiring for IT roles (user rule) - Pattern D (Cognizant / Concentrix reels)
-    spot = safe(company_spotlight, default=None)
+    # 1) ONE FAMOUS company trending on the internet, hiring in Canada (+ India) - Pattern D
+    spot = safe(trending_company, default=None)
     if spot:
         p = pick_pattern("company", used)
-        lab = f"{spot['company']} is hiring - IT roles in Canada" + (" + India" if spot["india"] else "")
+        lab = f"Trending: {spot['company']} is hiring - Canada" + (" + India" if spot["india"] else "")
         s = write_script("jobs", company_topic(spot), example=EXAMPLE_COMPANY, pattern=p)
         slots.append((f"{lab} | {pattern_label(p)}", s, [spot["careers"]] + [x["link"] for x in spot["canada"][:5]]))
     else:
-        slots.append(("IT company spotlight", None, []))
+        slots.append(("Trending company hiring", None, []))
 
-    # 2) Job Bank jobs Indians can apply for - rotates E (top-3 countdown) / C (top-N list) / G (myth-bust)
+    # 2) Job Bank: ONE job theme per day (Healthcare, IT, Caregiver, Trades, ...) - E (top-3) / G (myth-bust)
     p = pick_pattern("jobs", used, salt=1)
-    picks = india_jobs_pick(jobs_india, 10 if p == "C" else 3)
+    picks = india_jobs_pick(jobs_india, 3)
+    theme_line = (f"TODAY'S THEME: {theme['name']} jobs in Canada (every job below is a {theme['name']} job; the hook "
+                  f"must name the theme, e.g. 'Canada lo {theme['name']} jobs kosam chustunara?'). "
+                  f"Comment keyword: {theme['kw']}.\n")
     if picks:
-        lab = "Canada jobs - apply from India (no work permit needed to apply)"
-        s = write_script("jobs", india_jobs_topic(picks), example=EXAMPLE_JOBS if p == "E" else "", pattern=p)
+        lab = f"{theme['name']} jobs in Canada - apply from India (no work permit needed to apply)"
+        s = write_script("jobs", theme_line + india_jobs_topic(picks), example=EXAMPLE_JOBS if p == "E" else "", pattern=p)
         slots.append((f"{lab} | {pattern_label(p)}", s, [x["link"] for x in picks]))
     elif jobs_canada:
-        lab = "Canada jobs for PGWP / PR / work-permit holders"
-        s = write_script("jobs", jobs_topic(jobs_canada, "canada"), pattern=p)
+        lab = f"{theme['name']} jobs for PGWP / PR / work-permit holders"
+        s = write_script("jobs", theme_line + jobs_topic(jobs_canada, "canada"), pattern=p)
         slots.append((f"{lab} | {pattern_label(p)}", s, [x["link"] for x in jobs_canada[:6]]))
     else:
         used.discard(p)
-        slots.append(("Jobs from India", None, []))
+        slots.append((f"{theme['name']} jobs", None, []))
 
-    # 3) + 4) the day's two biggest immigration / overseas-Indians stories, each in a different news pattern
-    # 2nd story only if it is a strong Canada story; otherwise the evergreen explainers fill the slot
-    news_pick = stories[:1] + [st for st in stories[1:2] if float(st.get('score', 0)) >= 6.5
-                               and st.get('category') in ('immigration', 'jobs', 'relations')]
-    for n, st in enumerate(news_pick):
-        p = pick_pattern("news", used, salt=2 + n)
+    # 3) TOP 10-100 companies actively hiring for tech jobs in Canada (official boards) - Pattern C
+    hiring = safe(tech_hiring_list, default=[]) or []
+    if len(hiring) >= 10:
+        p = pick_pattern("list", used)
+        s = write_script("jobs", list_topic(hiring), pattern=p)
+        if s is not None:
+            s["official_links_to_dm"] = [c["careers"] for c in hiring]
+        slots.append((f"Top {len(hiring)} companies hiring for tech jobs in Canada | {pattern_label(p)}", s,
+                      [c["careers"] for c in hiring[:5]]))
+    else:
+        slots.append(("Top companies hiring for tech jobs in Canada", None, []))
+
+    # 4) immigration: the day's biggest immigration / overseas-Indians story (evergreen explainer if none)
+    if stories:
+        st = stories[0]
+        p = pick_pattern("news", used, salt=2)
         topic = f"STORY ({st.get('pattern', 'none')}): {st['headline']}. {st.get('what_happened', '')}"
         s = write_script("Immigration / overseas news", topic, ctx(st), pattern=p)
-        slots.append((f"News: {st['headline'][:70]} | {pattern_label(p)}", s, st.get("links", []) or st.get("refs", [])))
-
-    # 5) evergreen educational explainer from an official page (also fills any missing news slot)
-    while len(slots) < 5:
+        slots.append((f"Immigration: {st['headline'][:70]} | {pattern_label(p)}", s, st.get("links", []) or st.get("refs", [])))
+    else:
         ev = evergreen_pick(used)
-        if not ev:
-            slots.append(("Educational explainer", None, []))
-            continue
-        item, text, p = ev
-        EVERGREEN.remove(item)  # not twice in one run
-        s = write_script("evergreen", evergreen_topic(item), text, pattern=p)
-        if s and not s.get("official_links_to_dm"):
-            s["official_links_to_dm"] = item["urls"]
-        slots.append((f"Educational: {item['topic'][:70]} | {pattern_label(p)}", s, item["urls"]))
+        if ev:
+            item, text, p = ev
+            s = write_script("evergreen", evergreen_topic(item), text, pattern=p)
+            if s and not s.get("official_links_to_dm"):
+                s["official_links_to_dm"] = item["urls"]
+            slots.append((f"Immigration explainer: {item['topic'][:70]} | {pattern_label(p)}", s, item["urls"]))
+        else:
+            slots.append(("Immigration", None, []))
 
     lineup = ", ".join(f"{(s or {}).get('pattern') or '-'}" for _, s, _ in slots)
     log(f"[SCRIPTS] {len(slots)} scripts, patterns today: {lineup}")
     text = ("==================================================\n"
             f"CANADA-INDIA DAILY — {NOW_IST.strftime('%d %b %Y, %I:%M %p IST')}\n"
-            f"{len(slots)} scripts, each in a different viral-reel pattern (today: {lineup})\n"
+            f"{len(slots)} scripts: trending company | {theme['name']} jobs | top tech companies list | immigration "
+            f"(patterns: {lineup})\n"
             "==================================================\n\n"
             + "".join(script_block(i, lab, s, links) for i, (lab, s, links) in enumerate(slots, 1))
-            + (f"{spot['company'].upper()} - ALL CANADA IT ROLES (official)\n"
-               + "".join(f"  • {x['role']} | {x['location']} | posted {x['posted']}\n    {x['link']}\n" for x in spot["canada"])
+            + (f"{spot['company'].upper()} - CANADA + INDIA ROLES (official)\n"
+               + "".join(f"  • [CANADA] {x['role']} | {x['location']} | posted {x['posted']}\n    {x['link']}\n" for x in spot["canada"])
                + "".join(f"  • [INDIA] {x['role']} | {x['location']} | posted {x['posted']}\n    {x['link']}\n" for x in spot["india"])
                + "\n" if spot else "")
-            + jobs_block("JOBS OPEN TO INDIANS FROM INDIA", jobs_india)
-            + jobs_block("JOBS FOR PEOPLE IN CANADA (PGWP / PR / WORK PERMIT)", jobs_canada)
+            + (f"TOP {len(hiring)} COMPANIES HIRING FOR TECH JOBS IN CANADA (the DM sheet, official boards, last "
+               f"{COMPANY_DAYS} days)\n"
+               + "".join(f"  {i}. {c['company']} — {c['count']} roles | {', '.join(c['cities']) or '-'} | {c['careers']}\n"
+                         for i, c in enumerate(hiring, 1)) + "\n" if hiring else "")
+            + jobs_block(f"{theme['name'].upper()} JOBS OPEN TO INDIANS FROM INDIA", jobs_india)
+            + jobs_block(f"{theme['name'].upper()} JOBS FOR PEOPLE IN CANADA (PGWP / PR / WORK PERMIT)", jobs_canada)
             + stories_block(stories) + "\n")
     safe(write_doc, google_creds(), text)
     safe(send_email, [f"<b>Script {i} ({lab}):</b> {(s or {}).get('title', 'nothing strong today')}"
                       for i, (lab, s, _) in enumerate(slots, 1)]
-         + [f"IT company today: {spot['company'] if spot else '-'}. Jobs found: {len(jobs_india)} for Indians in India, "
-            f"{len(jobs_canada)} for PGWP/PR/work-permit holders. Stories tracked: {len(stories)}."])
+         + [f"Trending company: {spot['company'] if spot else '-'}. Theme: {theme['name']}. Tech companies listed: "
+            f"{len(hiring)}. Stories tracked: {len(stories)}."])
     log("[DONE]")
 
 
