@@ -206,6 +206,7 @@ def discover_gemini_models() -> list[str]:
 
 
 GEMINI_MODELS = discover_gemini_models()
+DEAD_MODELS: set[str] = set()   # models that hit 404 / daily quota in this run
 # lite models research badly: used only as the LAST fallback when the good ones are out of quota
 GOOD_MODELS = [m for m in GEMINI_MODELS if "lite" not in m] + [m for m in GEMINI_MODELS if "lite" in m]
 
@@ -215,6 +216,8 @@ def call_gemini(prompt: Any, want_json: bool = True, search: bool = False, model
     """Call Gemini with model fallback. search=True lets Gemini use Google Search (research)."""
     last_err: Exception | None = None
     for model_name in models or GEMINI_MODELS:
+        if model_name in DEAD_MODELS:
+            continue                                        # out of quota / gone earlier this run: skip at once
         for attempt in range(2):
             try:
                 config: dict[str, Any] = dict(extra_config or {})
@@ -232,7 +235,12 @@ def call_gemini(prompt: Any, want_json: bool = True, search: bool = False, model
                 log(f"[GEMINI WARN] {model_name} try {attempt + 1}: {str(exc)[:160]}")
                 msg = str(exc)
                 if "404" in msg or "NOT_FOUND" in msg:
+                    DEAD_MODELS.add(model_name)
                     break                                   # model gone: next model
+                if "429" in msg and attempt == 1:
+                    DEAD_MODELS.add(model_name)             # 429 twice = daily quota used up: never retry it this run
+                    log(f"[GEMINI] {model_name} out of quota, skipped for the rest of this run")
+                    break
                 time.sleep(25 if ("429" in msg or "503" in msg) else 4)   # busy / per-minute limit: wait
     raise RuntimeError(f"All Gemini models failed: {last_err}")
 
@@ -503,6 +511,8 @@ Reply with ONLY a JSON object:
 "extra_facts": ["2-4 important facts the creators did not say"],
 "india_angle": "why it matters for Indians (money in rupees, apps, jobs) or empty"}}"""
     for model_name in GOOD_MODELS:
+        if model_name in DEAD_MODELS:
+            continue
         try:
             resp = gemini_client.models.generate_content(model=model_name, contents=prompt,
                                                          config={"tools": [{"google_search": {}}]})
