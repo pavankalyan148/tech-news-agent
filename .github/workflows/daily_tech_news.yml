@@ -19,6 +19,10 @@ on:
         description: "true only for cron-job.org (skips if today's run is already done)"
         required: false
         default: "false"
+      wait_minutes:
+        description: "Not used any more (kept so the old cron-job.org call is still accepted)"
+        required: false
+        default: "0"
       dry_run:
         description: "true = test only: print the scripts, no email / Sheet / Doc"
         required: false
