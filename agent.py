@@ -559,7 +559,10 @@ so a normal Telugu viewer understands every line.
 
 FIXED STRUCTURE, EVERY SCRIPT, IN THIS ORDER (the user's rule, 06-Dec-2026):
   1. NEGATIVE HOOK (line 1, 4-10 words): fear / loss / danger / "you are not safe" framing, as a question or
-     claim ("Mee UPI, bank passwords inka safe kaadu?", "China AI tho CIA, FBI ni hack chesindi?").
+     claim about a loss or danger to the viewer or the world, NOT a neutral curiosity question
+     GOOD: "Mee UPI, bank passwords inka safe kaadu!", "China AI tho CIA, FBI ni hack chesindi!",
+           "Mee IT job ki AI agents expiry date pettesayi!", "Nvidia chips tho China war ki ready avtondi!"
+     BAD (neutral): "Nvidia chips China ki vellaya?", "Satya Nadella kotta AI plan".
   2. RE-HOOK / OPEN LOOP (line 2): promise a bigger danger or answer at the end
      ("Kani asalu danger aa hack kaadu, chivarlo cheptha.").
   3. INFO 1 (3-5 lines): source line + what happened, exact names/numbers.
@@ -680,21 +683,26 @@ Reply in EXACTLY this format, nothing else:
     judged = safe(judge_script, out["script"], material, default={}) or {}
     best = dict(out, score=float(judged.get("score") or 0), notes="; ".join(judged.get("fixes", [])[:4]))
     log(f"[SCORE] {best['score']}/10 {judged.get('fixes', [])[:2]}")
-    if judged and best["score"] < 10 and minutes_left() > 0:
+    cur, fixes = out, judged.get("fixes", [])
+    for rnd in range(2):                                   # up to 2 rewrites while below 10/10
+        if not judged or best["score"] >= 10 or not fixes or minutes_left() < 0:
+            break
         try:
             new = parse_script_reply(call_gemini(
-                base + "\n\nYOUR DRAFT:\n" + out["script"] + f"\n\nA strict editor scored it {best['score']}/10. "
+                base + "\n\nYOUR DRAFT:\n" + cur["script"] + f"\n\nA strict editor scored it {best['score']}/10. "
                 "Fix EVERY point below so it scores 10/10, keep the fixed structure and the facts, reply in the "
-                "same format:\n- " + "\n- ".join(judged.get("fixes", [])), want_json=False, models=GOOD_MODELS))
+                "same format:\n- " + "\n- ".join(fixes), want_json=False, models=GOOD_MODELS))
         except Exception as exc:
             log(f"[SCRIPT WARN] rewrite: {exc}")
-            new = {}
-        if new.get("script") and not script_problems(new["script"], lo, hi):
-            j2 = safe(judge_script, new["script"], material, default={}) or {}
-            s2 = float(j2.get("score") or 0)
-            log(f"[SCORE] after rewrite {s2}/10")
-            if s2 >= best["score"]:
-                best = dict(new, score=s2, notes="; ".join(j2.get("fixes", [])[:4]))
+            break
+        if not new.get("script") or script_problems(new["script"], lo, hi):
+            continue
+        j2 = safe(judge_script, new["script"], material, default={}) or {}
+        s2 = float(j2.get("score") or 0)
+        log(f"[SCORE] after rewrite {rnd + 1}: {s2}/10")
+        cur, fixes = new, j2.get("fixes", [])
+        if s2 >= best["score"]:
+            best = dict(new, score=s2, notes="; ".join(fixes[:4]))
     return best
 
 
@@ -703,6 +711,8 @@ def judge_script(script: str, material: str) -> dict[str, Any]:
     prompt = f"""You are the strictest reel editor of Dhairyam.tech (Telugu tech news, Tenglish). Score this script 0-10.
 Give 10 ONLY if ALL are true:
 {JUDGE_RULES.format(lo=SCRIPT_CHARS[0], hi=SCRIPT_CHARS[1])} (script is now {len(script)} chars)
+Every point below 10 MUST come with a concrete fix (the exact new line to use). If you cannot name a concrete
+change, the script is 10/10: never take points off for "verify" or "make sure".
 Return JSON: {{"score": 0-10, "fixes": ["exact changes needed to reach 10/10; empty if 10"]}}
 MATERIAL:
 {material}
