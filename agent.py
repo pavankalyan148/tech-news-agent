@@ -35,6 +35,7 @@ from typing import Any
 import feedparser
 import requests
 from google import genai
+from google.genai import types
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
@@ -158,7 +159,14 @@ def log(msg: str) -> None:
 # =============================================================================
 # GEMINI (auto-picks a model that exists today, so a renamed model never breaks the run)
 # =============================================================================
-gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+# 90 s per call: an overloaded model used to hang 5-20 min per call and the 07-Dec run hit GitHub's 60-min limit.
+gemini_client = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=90_000))
+RUN_START = time.time()
+RUN_BUDGET_SEC = env_int("RUN_BUDGET_MIN", 40) * 60       # stop the 10/10 rewrites after this, still deliver
+
+
+def minutes_left() -> float:
+    return (RUN_BUDGET_SEC - (time.time() - RUN_START)) / 60
 
 
 def discover_gemini_models() -> list[str]:
@@ -190,6 +198,7 @@ def discover_gemini_models() -> list[str]:
 
 
 GEMINI_MODELS = discover_gemini_models()
+BUSY: dict[str, int] = {}       # 503 / timeout count per model this run
 DEAD_MODELS: set[str] = set()   # models that hit 404 / daily quota in this run
 # lite models research badly: used only as the LAST fallback when the good ones are out of quota
 GOOD_MODELS = [m for m in GEMINI_MODELS if "lite" not in m] + [m for m in GEMINI_MODELS if "lite" in m]
@@ -199,9 +208,9 @@ def call_gemini(prompt: Any, want_json: bool = True, search: bool = False, model
                 extra_config: dict[str, Any] | None = None) -> Any:
     """Call Gemini with model fallback. search=True lets Gemini use Google Search (research)."""
     last_err: Exception | None = None
-    for model_name in models or GEMINI_MODELS:
-        if model_name in DEAD_MODELS:
-            continue                                        # out of quota / gone earlier this run: skip at once
+    order = [m for m in (models or GEMINI_MODELS) if m not in DEAD_MODELS]
+    order = [m for m in order if BUSY.get(m, 0) < 2] + [m for m in order if BUSY.get(m, 0) >= 2]   # busy models last
+    for model_name in order:
         for attempt in range(2):
             try:
                 config: dict[str, Any] = dict(extra_config or {})
@@ -225,7 +234,10 @@ def call_gemini(prompt: Any, want_json: bool = True, search: bool = False, model
                     DEAD_MODELS.add(model_name)             # daily quota used up: never retry it this run
                     log(f"[GEMINI] {model_name} out of quota, skipped for the rest of this run")
                     break
-                time.sleep(25 if ("429" in msg or "503" in msg) else 4)   # busy / per-minute limit: wait
+                if "503" in msg or "504" in msg or "UNAVAILABLE" in msg or "DEADLINE" in msg or "timed out" in msg.lower() or "timeout" in msg.lower():
+                    BUSY[model_name] = BUSY.get(model_name, 0) + 1
+                    break                                   # overloaded / slow: next model at once
+                time.sleep(20 if "429" in msg else 4)       # per-minute limit: wait, then retry once
     raise RuntimeError(f"All Gemini models failed: {last_err}")
 
 
@@ -293,13 +305,19 @@ def safe(fn, *args, default=None):
 # =============================================================================
 # STEP 1: NEWS FROM 45+ SITES  +  WHAT TOP TECH YOUTUBERS ARE COVERING (titles only)
 # =============================================================================
+def parse_feed(url: str):
+    """Download with a 20 s timeout (feedparser alone can hang forever on a slow site), then parse."""
+    r = requests.get(url, timeout=20, headers={"User-Agent": UA})
+    return feedparser.parse(r.content)
+
+
 def collect_site_news(hours: int) -> list[dict[str, Any]]:
     cutoff = NOW_UTC - timedelta(hours=hours)
     items: list[dict[str, Any]] = []
     live = 0
     for site, url in NEWS_FEEDS:
         try:
-            p = feedparser.parse(url, agent=UA)
+            p = parse_feed(url)
             n = 0
             for e in p.entries[:60]:
                 pub = entry_time(e)
@@ -323,7 +341,7 @@ def creator_titles() -> list[str]:
     cutoff = NOW_UTC - timedelta(hours=CREATOR_LOOKBACK_HOURS)
     for cid in YT_CREATORS:
         try:
-            p = feedparser.parse(f"https://www.youtube.com/feeds/videos.xml?channel_id={cid}", agent=UA)
+            p = parse_feed(f"https://www.youtube.com/feeds/videos.xml?channel_id={cid}")
             for e in p.entries[:10]:
                 pub = entry_time(e)
                 if pub and pub >= cutoff and e.get("title"):
@@ -514,7 +532,8 @@ FIXED STRUCTURE, EVERY SCRIPT, IN THIS ORDER (the user's rule, 06-Dec-2026):
   5. INFO 2 (3-5 lines): how it works + one everyday analogy + denial/reply.
   6. RE-HOOK 3 (1 line): "Ippudu asalu danger:" / "Ippudu chivari twist:".
   7. ANSWER TO THE HOOK (2-3 lines): pay off line 1 and line 2 clearly, with its source; one sum-up line.
-  8. INDIAN ANGLE (2-3 lines): one REAL India number with its source + what it means for Indians.
+  8. INDIAN ANGLE (2-3 lines): what it means for Indians (UPI, banking, Aadhaar, jobs, prices); add a REAL India
+     number with its source ONLY if the MATERIAL has one.
   9. END: one debate question + "Comment lo cheppandi." + "Daily tech news kosam Dhairyam.tech ni follow avvandi."
 
 - Source line: "<New York Times / Reuters / official site> report prakaram," (its screenshot goes on screen).
@@ -524,7 +543,7 @@ FIXED STRUCTURE, EVERY SCRIPT, IN THIS ORDER (the user's rule, 06-Dec-2026):
 - Include the denial / reply if there is one ("China matram deny chestondi.").
 - The twist: "Ippudu asalu danger:" + the bigger, scarier angle with its source.
 - One sum-up line ("Ante AI attack weapon ayyindi, AI companies ye target ayyayi.").
-- India: one REAL India number with its source, then what it means for UPI / banking / Aadhaar / jobs / prices.
+- Never invent a number, name or source that is not in the MATERIAL.
 - If something is only a claim, say so once ("Kani jagrtha ga vinandi. Ivi claims matrame.").
 - End: one debate question + "Comment lo cheppandi." + "Daily tech news kosam Dhairyam.tech ni follow avvandi."
 - NEVER name a YouTuber / creator / channel / Instagram page. Never copy an article's sentences."""
@@ -628,6 +647,9 @@ Reply in EXACTLY this format, nothing else:
             best = dict(out, score=score, notes="; ".join(judged.get("fixes", [])[:4]))
         if score >= 10 or attempt == 3 or not judged:
             break
+        if minutes_left() < 0:
+            log("[SCORE] time budget used up: keeping the best draft so far")
+            break
         try:
             new = parse_script_reply(call_gemini(
                 base + "\n\nYOUR DRAFT:\n" + out["script"] + f"\n\nA strict editor scored it {score}/10. "
@@ -653,7 +675,8 @@ Give 10 ONLY if ALL are true:
 4. The answer clearly pays off the hook and open loop (no cheating, no clickbait without payoff).
 5. Every fact, name and number is in the MATERIAL (no invented facts); a source line names the outlet.
 6. One fact per short line, simple Tenglish a normal Telugu viewer understands, one everyday analogy.
-7. Indian angle has a real India number with its source and a clear "why it matters to me".
+7. Indian angle gives a clear "why it matters to me" for Indians; it uses a real India number with its source
+   ONLY IF the MATERIAL has one (never demand or invent a number that is not in the MATERIAL).
 8. Ends with a debate question + "Comment lo cheppandi." + "Daily tech news kosam Dhairyam.tech ni follow avvandi."
 9. No YouTuber/creator names, no filler, no greeting, length {SCRIPT_CHARS[0]}-{SCRIPT_CHARS[1]} chars (now {len(script)}).
 Return JSON: {{"score": 0-10, "fixes": ["exact changes needed to reach 10/10; empty if 10"]}}
