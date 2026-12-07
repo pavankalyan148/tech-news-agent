@@ -16,7 +16,9 @@ shot on 03-05 Dec 2026: NSA post-quantum warning, Jensen Huang vs the US Senate,
   5. For each: reads the articles, keeps the points common to 2+ sites, then Gemini + Google Search
      confirms them on big outlets (NYT, Reuters, FT, Bloomberg, official sites) and finds one real India number.
   6. Writes 3 scripts (~1,000-1,500 chars, ~60-90 s): negative hook -> re-hook -> info -> re-hook -> info ->
-     re-hook -> answer -> Indian angle -> end. A strict editor scores each /10; rewritten until 10/10 (max 3).
+     re-hook -> answer -> Indian angle -> end. The writer self-checks against the editor's 10/10 rules; the editor scores it, one rewrite if below 10.
+  Speed: feeds load in parallel, the 3 stories are researched + written at the same time, one Gemini call
+  per story for research, fastest Gemini model tried first, 60 s per call.
 
 Output: Email (3 full scripts), Google Doc (today only), Sheet (Creatives = today, History = all days).
 """
@@ -26,6 +28,7 @@ import os
 import re
 import smtplib
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -159,8 +162,8 @@ def log(msg: str) -> None:
 # =============================================================================
 # GEMINI (auto-picks a model that exists today, so a renamed model never breaks the run)
 # =============================================================================
-# 90 s per call: an overloaded model used to hang 5-20 min per call and the 07-Dec run hit GitHub's 60-min limit.
-gemini_client = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=90_000))
+# 60 s per call: an overloaded model used to hang 5-20 min per call and the 07-Dec run hit GitHub's 60-min limit.
+gemini_client = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=60_000))
 RUN_START = time.time()
 RUN_BUDGET_SEC = env_int("RUN_BUDGET_MIN", 40) * 60       # stop the 10/10 rewrites after this, still deliver
 
@@ -198,6 +201,30 @@ def discover_gemini_models() -> list[str]:
 
 
 GEMINI_MODELS = discover_gemini_models()
+
+
+def fastest_first(models: list[str]) -> list[str]:
+    """Ping the top 4 models at the same time (tiny prompt, 20 s limit) and try the fastest ones first.
+    An overloaded model (e.g. 3.8 Flash on 06/07-Dec, 5-20 min per call) goes to the back."""
+    quick = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(timeout=20_000))
+    top = [m for m in models if "lite" not in m][:4]
+
+    def ping(m: str) -> tuple[str, float]:
+        t = time.time()
+        try:
+            quick.models.generate_content(model=m, contents="Reply: ok")
+            return m, time.time() - t
+        except Exception:
+            return m, 999.0
+    with ThreadPoolExecutor(max_workers=len(top) or 1) as pool:
+        speed = dict(pool.map(ping, top))
+    ordered = sorted(top, key=lambda m: speed[m]) + [m for m in models if m not in top]
+    log("[GEMINI] speed check: " + ", ".join(f"{m} {speed[m]:.0f}s" for m in top))
+    return ordered
+
+
+GEMINI_MODELS = fastest_first(GEMINI_MODELS)
+SEARCH_DEAD: list[bool] = []   # Google Search quota used up this run
 BUSY: dict[str, int] = {}       # 503 / timeout count per model this run
 DEAD_MODELS: set[str] = set()   # models that hit 404 / daily quota in this run
 # lite models research badly: used only as the LAST fallback when the good ones are out of quota
@@ -305,16 +332,28 @@ def safe(fn, *args, default=None):
 # =============================================================================
 # STEP 1: NEWS FROM 45+ SITES  +  WHAT TOP TECH YOUTUBERS ARE COVERING (titles only)
 # =============================================================================
+FEED_CACHE: dict[str, Any] = {}
+
+
 def parse_feed(url: str):
-    """Download with a 20 s timeout (feedparser alone can hang forever on a slow site), then parse."""
-    r = requests.get(url, timeout=20, headers={"User-Agent": UA})
-    return feedparser.parse(r.content)
+    """Download with a 20 s timeout (feedparser alone can hang forever on a slow site), then parse. Cached."""
+    if url not in FEED_CACHE:
+        r = requests.get(url, timeout=20, headers={"User-Agent": UA})
+        FEED_CACHE[url] = feedparser.parse(r.content)
+    return FEED_CACHE[url]
+
+
+def prefetch_feeds(urls: list[str]) -> None:
+    """Download all feeds AT THE SAME TIME (one by one took ~3 min)."""
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        list(pool.map(lambda u: safe(parse_feed, u), [u for u in urls if u not in FEED_CACHE]))
 
 
 def collect_site_news(hours: int) -> list[dict[str, Any]]:
     cutoff = NOW_UTC - timedelta(hours=hours)
     items: list[dict[str, Any]] = []
     live = 0
+    prefetch_feeds([u for _, u in NEWS_FEEDS])
     for site, url in NEWS_FEEDS:
         try:
             p = parse_feed(url)
@@ -339,6 +378,7 @@ def creator_titles() -> list[str]:
     """Newest video titles (last 3 days) of top tech YouTubers, from YouTube's free RSS. No API quota."""
     titles: list[str] = []
     cutoff = NOW_UTC - timedelta(hours=CREATOR_LOOKBACK_HOURS)
+    prefetch_feeds([f"https://www.youtube.com/feeds/videos.xml?channel_id={cid}" for cid in YT_CREATORS])
     for cid in YT_CREATORS:
         try:
             p = parse_feed(f"https://www.youtube.com/feeds/videos.xml?channel_id={cid}")
@@ -446,8 +486,9 @@ def article_text(url: str) -> str:
         return ""
 
 
-def common_points(story: dict[str, Any]) -> dict[str, Any]:
-    """Read the articles (one per site), keep only the points that are COMMON across them."""
+def research_story(story: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """ONE Gemini call per story: read the articles + Google Search check on big outlets + India angle.
+    If the Search quota is used up, the same prompt runs without Search (facts from the articles only)."""
     one_per_site: dict[str, dict[str, Any]] = {}
     for a in story["articles"]:
         one_per_site.setdefault(a["site"], a)
@@ -455,64 +496,58 @@ def common_points(story: dict[str, Any]) -> dict[str, Any]:
     for a in list(one_per_site.values())[:ARTICLES_TO_READ]:
         t = article_text(a["url"])
         a["read"] = bool(t)
-        texts.append({"site": a["site"], "title": a["title"], "text": t or a["summary"]})
-    log(f"[NEWS] read {sum(1 for x in texts if len(x['text']) > 300)}/{len(texts)} full articles")
-    prompt = f"""These are {len(texts)} articles from different sites about the same story: "{story['story']}".
-1. List each article's main points.
-2. Keep the COMMON points: facts stated in 2+ articles (exact names, numbers, dates, prices, %).
+        texts.append({"site": a["site"], "title": a["title"], "text": (t or a["summary"])[:3500]})
+    log(f"[NEWS] read {sum(1 for x in texts if len(x['text']) > 300)}/{len(texts)} full articles: {story['story'][:60]}")
+    task = f"""Today is {NOW_IST:%d %B %Y}. Story: "{story['story']}".
+Below are {len(texts)} articles about it from different tech sites.
+1. Keep the COMMON points: facts stated in 2+ articles (exact names, numbers, dates, prices, %).
    If only one article could be read, keep its hard facts.
-3. Note who REPORTED it first / the original source (e.g. New York Times, Reuters, FT, Bloomberg, official
-   blog or government advisory) and any denial or reply from the company/government.
-Return JSON: {{"headline": "...", "common_points": [{{"point": "...", "sites": ["..."]}}],
-"original_source": "...", "denial_or_reply": "or empty", "twist": "the most surprising fact, or empty",
-"keywords": ["6-10 keywords"], "only_one_site": ["important points only one site said"]}}
-ARTICLES: {json.dumps(texts, ensure_ascii=False)}"""
-    return call_gemini(prompt, models=GOOD_MODELS)
-
-
-def confirm_story(story: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    """Gemini + Google Search: confirm on big outlets, add the latest facts and one real India number."""
-    c = story.get("common", {})
-    prompt = f"""Use Google Search. Today is {NOW_IST:%d %B %Y}.
-STORY: {c.get('headline') or story['story']}
-POINTS FROM TECH SITES: {json.dumps([p.get('point', '') for p in c.get('common_points', [])][:12], ensure_ascii=False)}
-Check big outlets and official sources (New York Times, Reuters, Financial Times, Bloomberg, WSJ, AP, BBC,
-official company blogs, government sites like nsa.gov, cisa.gov, cert-in.org.in, pib.gov.in).
+2. Find who REPORTED it first (New York Times, Reuters, FT, Bloomberg, official blog, government advisory)
+   and any denial or reply.
+3. SEARCH_STEP
 Reply with ONLY a JSON object:
-{{"confirmed": true/false, "outlets": ["big outlets that reported it"],
-"confirmed_points": ["points confirmed, with exact numbers/names/dates and which outlet said it"],
-"wrong_or_unconfirmed": ["points that are wrong or only claims"],
-"latest": ["1-3 newest developments in the last 24 h (reactions, denials, new numbers)"],
+{{"headline": "...", "common_points": [{{"point": "...", "sites": ["..."]}}],
+"original_source": "...", "denial_or_reply": "or empty", "twist": "the most surprising fact, or empty",
+"keywords": ["6-10 keywords"],
+"outlets": ["big outlets that reported it"],
+"confirmed_points": ["extra points confirmed by big outlets, with which outlet said it"],
+"wrong_or_unconfirmed": ["points that are only claims"],
+"latest": ["1-3 newest developments in the last 24 h"],
 "india_angle": "why it matters to Indians (UPI, Aadhaar, banking, jobs, Indian companies, prices in rupees)",
-"india_number": "ONE real, recent India number that fits (e.g. CERT-In incidents, users, rupees) + its source, or empty"}}"""
-    for model_name in GOOD_MODELS:
-        if model_name in DEAD_MODELS:
-            continue
-        try:
-            resp = gemini_client.models.generate_content(model=model_name, contents=prompt,
-                                                         config={"tools": [{"google_search": {}}]})
-            data = json_from_text(resp.text or "")
-            sources: list[str] = []
+"india_number": "ONE real, recent India number that fits + its source, or empty (never invent)"}}
+ARTICLES: {json.dumps(texts, ensure_ascii=False)}"""
+    with_search = task.replace("SEARCH_STEP", "Use Google Search to confirm it on big outlets and official sources (NYT, Reuters, "
+                               "FT, Bloomberg, AP, BBC, company blogs, nsa.gov, cisa.gov, cert-in.org.in, pib.gov.in), "
+                               "add the latest developments and one real India number.")
+    if not SEARCH_DEAD:
+        for model_name in [m for m in GOOD_MODELS if m not in DEAD_MODELS and BUSY.get(m, 0) < 2][:3]:
             try:
-                for ch in (resp.candidates[0].grounding_metadata.grounding_chunks or []):
-                    if ch.web and ch.web.uri:
-                        sources.append(f"{ch.web.title or ''} {ch.web.uri}".strip())
-            except Exception:
-                pass
-            if data:
-                log(f"[CONFIRM] confirmed={data.get('confirmed')} outlets={data.get('outlets', [])[:5]} ({model_name})")
-                return data, list(dict.fromkeys(sources))[:6]
-        except Exception as exc:
-            msg = str(exc)
-            log(f"[CONFIRM WARN] {model_name}: {msg[:160]}")
-            if "404" in msg or "NOT_FOUND" in msg:
-                DEAD_MODELS.add(model_name)
-            elif "429" in msg:
-                # Google Search grounding has its OWN small quota: skip the outlet check, keep the models for writing
-                log("[CONFIRM] search quota used up, writing from the tech-site facts only")
-                return {}, []
-            time.sleep(3)
-    return {}, []
+                resp = gemini_client.models.generate_content(model=model_name, contents=with_search,
+                                                             config={"tools": [{"google_search": {}}]})
+                data = json_from_text(resp.text or "")
+                sources: list[str] = []
+                try:
+                    for ch in (resp.candidates[0].grounding_metadata.grounding_chunks or []):
+                        if ch.web and ch.web.uri:
+                            sources.append(f"{ch.web.title or ''} {ch.web.uri}".strip())
+                except Exception:
+                    pass
+                if data:
+                    log(f"[RESEARCH] {len(data.get('common_points', []))} points, outlets {data.get('outlets', [])[:4]} ({model_name})")
+                    return data, list(dict.fromkeys(sources))[:6]
+            except Exception as exc:
+                msg = str(exc)
+                log(f"[RESEARCH WARN] {model_name}: {msg[:140]}")
+                if "429" in msg:
+                    SEARCH_DEAD.append(True)     # Search has its OWN small quota: stop using it this run
+                    log("[RESEARCH] Google Search quota used up: articles only from now on")
+                    break
+                if "404" in msg or "NOT_FOUND" in msg:
+                    DEAD_MODELS.add(model_name)
+                else:
+                    BUSY[model_name] = BUSY.get(model_name, 0) + 1
+    no_search = task.replace("SEARCH_STEP", "Do not search. Use only the articles; leave outlets/latest/india_number empty if unknown.")
+    return call_gemini(no_search, models=GOOD_MODELS), []
 
 
 # =============================================================================
@@ -606,6 +641,9 @@ def write_script(material: str) -> dict[str, Any]:
 {TECH_STYLE}
 - Length: {lo}-{hi} characters.
 
+BEFORE YOU REPLY, check your script against the strict editor's 10/10 rules and fix anything that fails:
+{JUDGE_RULES.format(lo=lo, hi=hi)}
+
 EXAMPLE OF A PERFECT SCRIPT (the user shot this one; copy its structure and rhythm, NOT its topic):
 <<<
 {TECH_EXAMPLE}
@@ -623,7 +661,7 @@ Reply in EXACTLY this format, nothing else:
 <the 6-10 keywords the script is built on, comma separated>"""
     out: dict[str, Any] = {}
     prompt = base
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             out = parse_script_reply(call_gemini(prompt, want_json=False, models=GOOD_MODELS))
         except Exception as exc:
@@ -637,31 +675,26 @@ Reply in EXACTLY this format, nothing else:
     if not out.get("script"):
         return {"title": "[Gemini failed to write this script today]", "script": "", "keywords": [], "score": 0}
 
-    # 10/10 LOOP: a strict editor scores the script; rewrite with its fixes until 10/10 (max 3 rewrites).
-    best = dict(out, score=-1.0, notes="")
-    for attempt in range(4):
-        judged = safe(judge_script, out.get("script", ""), material, default={}) or {}
-        score = float(judged.get("score") or 0)
-        log(f"[SCORE] {score}/10 (attempt {attempt + 1}) {judged.get('fixes', [])[:3]}")
-        if score > best["score"] and not script_problems(out.get("script", ""), lo, hi):
-            best = dict(out, score=score, notes="; ".join(judged.get("fixes", [])[:4]))
-        if score >= 10 or attempt == 3 or not judged:
-            break
-        if minutes_left() < 0:
-            log("[SCORE] time budget used up: keeping the best draft so far")
-            break
+    # 10/10 CHECK: the writer already self-checked against the editor's rules; the strict editor scores it once.
+    # Below 10 -> ONE rewrite with the editor's fixes, scored again; the better draft is kept.
+    judged = safe(judge_script, out["script"], material, default={}) or {}
+    best = dict(out, score=float(judged.get("score") or 0), notes="; ".join(judged.get("fixes", [])[:4]))
+    log(f"[SCORE] {best['score']}/10 {judged.get('fixes', [])[:2]}")
+    if judged and best["score"] < 10 and minutes_left() > 0:
         try:
             new = parse_script_reply(call_gemini(
-                base + "\n\nYOUR DRAFT:\n" + out["script"] + f"\n\nA strict editor scored it {score}/10. "
+                base + "\n\nYOUR DRAFT:\n" + out["script"] + f"\n\nA strict editor scored it {best['score']}/10. "
                 "Fix EVERY point below so it scores 10/10, keep the fixed structure and the facts, reply in the "
                 "same format:\n- " + "\n- ".join(judged.get("fixes", [])), want_json=False, models=GOOD_MODELS))
         except Exception as exc:
             log(f"[SCRIPT WARN] rewrite: {exc}")
-            break
-        if new.get("script"):
-            out = new
-    if best["score"] < 0:
-        best = dict(out, score=0.0, notes="could not be scored")
+            new = {}
+        if new.get("script") and not script_problems(new["script"], lo, hi):
+            j2 = safe(judge_script, new["script"], material, default={}) or {}
+            s2 = float(j2.get("score") or 0)
+            log(f"[SCORE] after rewrite {s2}/10")
+            if s2 >= best["score"]:
+                best = dict(new, score=s2, notes="; ".join(j2.get("fixes", [])[:4]))
     return best
 
 
@@ -669,7 +702,16 @@ def judge_script(script: str, material: str) -> dict[str, Any]:
     """Strict editor: score the script /10 against the fixed structure and the facts."""
     prompt = f"""You are the strictest reel editor of Dhairyam.tech (Telugu tech news, Tenglish). Score this script 0-10.
 Give 10 ONLY if ALL are true:
-1. Line 1 is a NEGATIVE hook (fear / loss / danger), 4-10 words, makes a Telugu viewer stop scrolling.
+{JUDGE_RULES.format(lo=SCRIPT_CHARS[0], hi=SCRIPT_CHARS[1])} (script is now {len(script)} chars)
+Return JSON: {{"score": 0-10, "fixes": ["exact changes needed to reach 10/10; empty if 10"]}}
+MATERIAL:
+{material}
+SCRIPT:
+{script}"""
+    return call_gemini(prompt, models=GOOD_MODELS)
+
+
+JUDGE_RULES = """1. Line 1 is a NEGATIVE hook (fear / loss / danger), 4-10 words, makes a Telugu viewer stop scrolling.
 2. Line 2 is an open loop that promises something bigger at the end.
 3. Order is: negative hook -> re-hook -> info -> re-hook -> info -> re-hook -> ANSWER to the hook -> Indian angle -> end.
 4. The answer clearly pays off the hook and open loop (no cheating, no clickbait without payoff).
@@ -678,13 +720,7 @@ Give 10 ONLY if ALL are true:
 7. Indian angle gives a clear "why it matters to me" for Indians; it uses a real India number with its source
    ONLY IF the MATERIAL has one (never demand or invent a number that is not in the MATERIAL).
 8. Ends with a debate question + "Comment lo cheppandi." + "Daily tech news kosam Dhairyam.tech ni follow avvandi."
-9. No YouTuber/creator names, no filler, no greeting, length {SCRIPT_CHARS[0]}-{SCRIPT_CHARS[1]} chars (now {len(script)}).
-Return JSON: {{"score": 0-10, "fixes": ["exact changes needed to reach 10/10; empty if 10"]}}
-MATERIAL:
-{material}
-SCRIPT:
-{script}"""
-    return call_gemini(prompt, models=GOOD_MODELS)
+9. No YouTuber/creator names, no filler, no greeting, length {lo}-{hi} chars."""
 
 
 def story_material(s: dict[str, Any]) -> str:
@@ -713,8 +749,8 @@ def story_material(s: dict[str, Any]) -> str:
 
 
 def research_and_write(s: dict[str, Any]) -> None:
-    s["common"] = safe(common_points, s, default={}) or {}
-    s["check"], s["sources"] = safe(confirm_story, s, default=({}, [])) or ({}, [])
+    data, s["sources"] = safe(research_story, s, default=({}, [])) or ({}, [])
+    s["common"] = s["check"] = data or {}
     s["script"] = write_script(story_material(s))
     size = "HUGE" if s["sites"] >= NEWS_HUGE_SITES else ("booming" if s["sites"] >= NEWS_MIN_SITES else "best available")
     s["rule"] = (f"hook {s['hook']:.0f}/10, {s['sites']} sites in last {s['hours']} h ({size}), "
@@ -842,9 +878,14 @@ def main() -> None:
     log(f"[HISTORY] {len(used)} recent topics to avoid")
 
     stories = safe(pick_stories, used, default=[]) or []
+    # the 3 stories are researched and written AT THE SAME TIME (was one after another: ~3x slower)
     for n, s in enumerate(stories, 1):
         log(f"[SCRIPT {n}] {s['story']}")
-        research_and_write(s)
+    with ThreadPoolExecutor(max_workers=max(1, len(stories))) as pool:
+        list(pool.map(lambda st: safe(research_and_write, st), stories))
+    for s in stories:
+        s.setdefault("script", {})
+        s.setdefault("rule", f"hook {s['hook']:.0f}/10, {s['sites']} sites")
 
     block = (f"DATE: {NOW_IST.strftime('%d %b %Y — %I:%M %p IST')}\n"
              f"TECH NEWS ONLY — top {len(stories)} stories by hook power + number of sites\n"
