@@ -411,9 +411,6 @@ SCORE HIGH (8-10):
   - anything that touches Indians directly: UPI, Aadhaar, Jio/Airtel, Indian data, iPhone made in India, jobs
 SCORE MEDIUM (5-7): big launches people will talk about (new GPT/Gemini/Claude model, iPhone/Tesla/SpaceX
   milestone), big layoffs, space/robotics firsts.
-INNOVATION (tag kind "innovation"; hook 6-9 when it is a real first): a breakthrough that helps people -
-  medical / health tech, clean energy & water, farming, disability tech, space & robotics firsts, Indian
-  inventors and startups solving a real problem (India first). Not plain product launches.
 SCORE LOW (0-4): product reviews, phone/laptop specs, deals and sales, how-tos, small funding rounds,
   earnings detail, app feature tweaks, opinion columns, podcasts, gaming patches."""
 
@@ -430,9 +427,7 @@ Below are the last hours' articles from {len(NEWS_FEEDS)} tech, AI and cyber-sec
 {json.dumps(creators[:120], ensure_ascii=False)}
 Do NOT pick these topics (already made into scripts recently): {json.dumps(avoid[:40], ensure_ascii=False)}
 Return JSON: {{"stories": [{{"story": "short headline", "article_ids": ["..."], "hook": 0-10,
-"creators": N, "kind": "scary" | "innovation" | "other", "why": "1 sentence: why it stops the scroll"}}]}},
-best 15 stories, best first. "scary" = hacks, breaches, spyware, AI danger, govt crackdowns, warnings, scandals.
-Include at least 3 "innovation" stories if any exist.
+"creators": N, "why": "1 sentence: why it stops the scroll"}}]}}, best 12 stories, best first.
 ARTICLES: {json.dumps(payload, ensure_ascii=False)}"""
     data = call_gemini(prompt, models=GOOD_MODELS)
     byid = {i["id"]: i for i in items}
@@ -445,12 +440,11 @@ ARTICLES: {json.dumps(payload, ensure_ascii=False)}"""
         s["sites"] = len({a["site"] for a in arts})
         s["hook"] = float(s.get("hook") or 0)
         s["creators"] = int(s.get("creators") or 0)
-        s["kind"] = str(s.get("kind") or "other").lower()
         s["score"] = round(s["hook"] * 1.5 + min(s["sites"], 15) * 0.6 + min(s["creators"], 5) * 1.0, 1)
         out.append(s)
     out.sort(key=lambda s: s["score"], reverse=True)
     for s in out:
-        log(f"[STORY] {s['score']:>5} | {s['kind'][:5]:5} | hook {s['hook']:.0f} | {s['sites']} sites | {s['creators']} creators | {s['story']}")
+        log(f"[STORY] {s['score']:>5} | hook {s['hook']:.0f} | {s['sites']} sites | {s['creators']} creators | {s['story']}")
     return out
 
 
@@ -472,15 +466,11 @@ def pick_stories(avoid: list[str]) -> list[dict[str, Any]]:
         s.setdefault("hours", 48)
     strong = [s for s in stories if s["hook"] >= MIN_HOOK and s["sites"] >= NEWS_MIN_SITES]
     order = strong + [s for s in stories if s not in strong]        # strong first, then the best available
-    # SLOTS (user, 11-Dec-2026): 1 = scariest big tech news, 2 = best innovation story, 3 = Claude GitHub repo
-    scary = next((s for s in order if s["kind"] == "scary"), order[0] if order else None)
-    innov = next((s for s in stories if s["kind"] == "innovation" and s is not scary and s["sites"] >= 2),
-                 next((s for s in stories if s["kind"] == "innovation" and s is not scary), None))
-    picked = [x for x in (scary, innov) if x]
-    picked += [s for s in order if s not in picked][:max(0, SCRIPTS_PER_DAY - 1 - len(picked))]
-    for s, slot in zip(picked, ("SCARY TECH NEWS", "INNOVATION")):
-        s["slot"] = slot
-    return picked[:SCRIPTS_PER_DAY - 1]
+    # Scripts 1-2 = top news stories by score (Varun beats); script 3 = Claude GitHub repo (user, 11-Dec-2026)
+    picked = order[:SCRIPTS_PER_DAY]          # main() keeps 2 + the repo (3rd news only if no repo is found)
+    for s in picked:
+        s["slot"] = "TECH NEWS"
+    return picked
 
 
 # =============================================================================
@@ -1052,8 +1042,7 @@ def main() -> None:
 
     stories = safe(pick_stories, used, default=[]) or []
     repo = safe(find_claude_repo, used)
-    if repo:
-        stories.append(repo)
+    stories = stories[:SCRIPTS_PER_DAY - 1] + ([repo] if repo else stories[SCRIPTS_PER_DAY - 1:SCRIPTS_PER_DAY])
     # the 3 stories are researched and written AT THE SAME TIME (was one after another: ~3x slower)
     for n, s in enumerate(stories, 1):
         log(f"[SCRIPT {n}] {s['story']}")
@@ -1064,7 +1053,7 @@ def main() -> None:
         s.setdefault("rule", f"hook {s['hook']:.0f}/10, {s['sites']} sites")
 
     block = (f"DATE: {NOW_IST.strftime('%d %b %Y — %I:%M %p IST')}\n"
-             f"Script 1 = scary tech news, Script 2 = innovation, Script 3 = trending Claude GitHub repo\n"
+             f"Scripts 1-2 = top tech news by hook power + sites, Script 3 = trending Claude GitHub repo\n"
              f"==================================================\n\n")
     block += "==================================================\n\n".join(script_block(n, s) for n, s in enumerate(stories, 1))
     if not stories:
