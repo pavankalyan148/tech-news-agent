@@ -73,6 +73,8 @@ def env_int(name: str, default: int) -> int:
 # =============================================================================
 SCRIPTS_PER_DAY = env_int("SCRIPTS_PER_DAY", 3)
 SCRIPT_CHARS = (env_int("SCRIPT_MIN_CHARS", 1_000), env_int("SCRIPT_MAX_CHARS", 1_500))   # ~60-90 s
+REPO_CHARS = (env_int("REPO_MIN_CHARS", 750), env_int("REPO_MAX_CHARS", 950))   # repo script = exactly ~1 min
+REPO_MAX_AGE_DAYS = env_int("REPO_MAX_AGE_DAYS", 60)   # only NEW repos, unless on GitHub Trending right now
 NEWS_MIN_SITES = env_int("NEWS_MIN_SITES", 3)        # a story needs 3+ different sites (else best available)
 NEWS_HUGE_SITES = env_int("NEWS_HUGE_SITES", 10)
 MIN_HOOK = env_int("MIN_HOOK", 6)                     # hook power /10 needed to be picked
@@ -501,11 +503,10 @@ def trending_repos() -> dict[str, int]:
 
 
 def find_claude_repo(avoid: list[str]) -> dict[str, Any] | None:
-    since = (NOW_UTC - timedelta(days=45)).strftime("%Y-%m-%d")
-    pushed = (NOW_UTC - timedelta(days=7)).strftime("%Y-%m-%d")
+    since = (NOW_UTC - timedelta(days=REPO_MAX_AGE_DAYS)).strftime("%Y-%m-%d")
     cands: dict[str, dict[str, Any]] = {}
     for q in (f"claude created:>{since} stars:>150", f"claude-code created:>{since} stars:>100",
-              f"topic:claude-code pushed:>{pushed} stars:>300", f"anthropic created:>{since} stars:>150"):
+              f"claude skill created:>{since} stars:>100", f"anthropic created:>{since} stars:>150"):
         try:
             r = requests.get("https://api.github.com/search/repositories", headers=GH_HEADERS, timeout=20,
                              params={"q": q, "sort": "stars", "order": "desc", "per_page": 30}).json()
@@ -528,6 +529,8 @@ def find_claude_repo(avoid: list[str]) -> dict[str, Any] | None:
         if name.lower() in used or name.split("/")[-1].lower() in used:
             continue
         age = max(1.0, (NOW_UTC - parse_dt(it["created_at"])).total_seconds() / 86400)
+        if age > REPO_MAX_AGE_DAYS and name not in trend:   # old repo: lifetime average is not a trend (user, 11-Dec)
+            continue
         per_day = trend.get(name) or it["stargazers_count"] / age
         rows.append({"name": name, "url": it["html_url"], "desc": (it.get("description") or "")[:200],
                      "stars": it["stargazers_count"], "per_day": int(per_day), "age_days": int(age),
@@ -563,11 +566,13 @@ REPOS (stars gained per day, total stars, description): {json.dumps(rows, ensure
         readme = rr.text[:9000] if rr.ok else ""
     except Exception:
         pass
-    material = (f"GITHUB REPO: {best['name']}  ({best['url']})\nDESCRIPTION: {best['desc']}\n"
+    kw = re.split(r"[-_.]", best["name"].split("/")[-1])[0].upper()[:12] or "LINK"
+    material = (f"DM KEYWORD: {kw}\nGITHUB REPO: {best['name']}  ({best['url']})\nDESCRIPTION: {best['desc']}\n"
                 f"STARS: {best['stars']} total, about {best['per_day']} new stars per day, repo is {best['age_days']} days old"
                 f"{', on GitHub Trending' if best['trending'] else ''}. Language: {best['lang']}\n"
                 f"WHY PICKED: helpful {best['helpful']:.0f}/10, wow {best['wow']:.0f}/10. {best['why']}\n\nREADME:\n{readme}")
     return {"story": best["name"], "slot": "CLAUDE GITHUB REPO", "kind": "repo", "material": material,
+            "dm_keyword": kw, "repo_url": best["url"],
             "articles": [{"site": "GitHub", "url": best["url"], "title": best["name"]}], "sites": 0,
             "hook": best["wow"], "creators": 0, "score": best["rating"], "hours": 0,
             "why": f"{best['why']} (+{best['per_day']} stars/day, {best['stars']} stars)"}
@@ -701,16 +706,19 @@ STORY_SHAPES = [
 
 
 REPO_STYLE = """THIS SCRIPT IS ABOUT A GITHUB REPO (free tool) THAT WORKS WITH CLAUDE, not a news story. Beats:
-  1. HOOK: what it does for the viewer + one proof number ("Claude ki ee okka free tool add cheste, mee mobile app
+  1. HOOK: what it does for the viewer + the star count as proof (MUST have a number) ("Claude ki ee okka free tool add cheste, mee mobile app
      ni 20 mandi AI testers test chestaru. GitHub lo 4,000 stars.").
   2. BRIDGE (1 line).
   3. PROBLEM: the pain it removes, in the viewer's life (students, creators, developers, small business).
   4. HOW IT WORKS FROM ZERO: 2-3 simple lines + one everyday analogy.
-  5. HOW TO USE: 2-4 short steps ("GitHub lo repo open cheyyandi... Claude Code lo install... ").
-     Name the repo clearly ONCE so viewers can search it (the repo link goes in the caption / pinned comment).
+  5. HOW TO USE: 1-2 short lines ("Okka command tho install avtundi."). No GitHub search steps, no commands read
+     out: the link and install steps go in the auto-DM.
   6. MY TAKE: one first-person line on who should use it.
   7. HONESTY: it is new / open-source; check what access it gets before giving it your files or accounts.
-  8. END: "Ee tool try chestara? Comment lo cheppandi." style line (vary it), then the follow line.
+  8. END (comment-keyword auto-DM, user 11-Dec-2026; ONE call to action, no debate question):
+     'Link, install steps kavalante comment lo "<DM KEYWORD>" ani type cheyyandi. Direct ga mee DM ki pampistanu.'
+     then "Daily tech news kosam Dhairyam.tech ni follow avvandi."
+LENGTH: exactly ~1 minute when spoken (about 120-135 words). Cut anything that is not hook, problem, how, honesty.
 Use only facts from the MATERIAL (README). Never invent features or numbers."""
 
 
@@ -750,7 +758,7 @@ def parse_script_reply(text: str) -> dict[str, Any]:
         return m.group(1).strip() if m else ""
     title = section("TITLE")
     kws = [k.strip(" -*•\t") for k in section("KEYWORDS").replace(",", "\n").splitlines() if k.strip(" -*•\t")]
-    return {"title": title.splitlines()[0] if title else "", "script": section("SCRIPT"), "keywords": kws}
+    return {"title": title.splitlines()[0] if title else "", "script": section("SCRIPT"), "keywords": kws, "dm": section("DM")}
 
 
 def script_problems(script: str, lo: int, hi: int) -> list[str]:
@@ -761,7 +769,7 @@ def script_problems(script: str, lo: int, hi: int) -> list[str]:
         probs.append(f"too long ({len(script)} chars, max {hi})")
     if len(re.findall(r"\d", script)) < 2:
         probs.append("not enough exact numbers/facts")
-    if script.count("\n") < 12:
+    if script.count("\n") < (9 if hi < 1000 else 12):
         probs.append("not enough line breaks (one fact per line)")
     bad = sorted({m.group(0).lower() for m in BANNED_PHRASES.finditer(script)})
     if bad:
@@ -779,6 +787,7 @@ def write_script(material: str, n: int = 0, kind: str = "news") -> dict[str, Any
     shape_name, shape_how = shape_for(n)
     if kind == "repo":
         shape_name, shape_how = "CLAUDE GITHUB REPO", REPO_STYLE
+        lo, hi = REPO_CHARS
     base = f"""You write news-reel scripts for Dhairyam.tech (Telugu audience, India first).
 {TECH_STYLE}
 - Length: {lo}-{hi} characters.
@@ -802,7 +811,10 @@ Reply in EXACTLY this format, nothing else:
 === SCRIPT ===
 <the full Tenglish script with line breaks, starting with the hook line>
 === KEYWORDS ===
-<the 6-10 keywords the script is built on, comma separated>"""
+<the 6-10 keywords the script is built on, comma separated>""" + ("""
+=== DM ===
+<the auto-DM reply in Tenglish, 1-3 short lines: official repo link + the real install command from the README
++ one safety line (official sources only)>""" if kind == "repo" else "")
     out: dict[str, Any] = {}
     prompt = base
     for attempt in range(3):
@@ -824,7 +836,7 @@ Reply in EXACTLY this format, nothing else:
 
     # 10/10 CHECK: the writer already self-checked against the editor's rules; the strict editor scores it once.
     # Below 10 -> ONE rewrite with the editor's fixes, scored again; the better draft is kept.
-    judged = safe(judge_script, out["script"], material, default={}) or {}
+    judged = safe(judge_script, out["script"], material, (lo, hi), default={}) or {}
     best = dict(out, score=float(judged.get("score") or 0), notes="; ".join(judged.get("fixes", [])[:4]))
     log(f"[SCORE] {best['score']}/10 {judged.get('fixes', [])[:2]}")
     cur, fixes = out, judged.get("fixes", [])
@@ -841,7 +853,7 @@ Reply in EXACTLY this format, nothing else:
             break
         if not new.get("script") or script_problems(new["script"], lo, hi):
             continue
-        j2 = safe(judge_script, new["script"], material, default={}) or {}
+        j2 = safe(judge_script, new["script"], material, (lo, hi), default={}) or {}
         s2 = float(j2.get("score") or 0)
         log(f"[SCORE] after rewrite {rnd + 1}: {s2}/10")
         cur, fixes = new, j2.get("fixes", [])
@@ -850,11 +862,12 @@ Reply in EXACTLY this format, nothing else:
     return best
 
 
-def judge_script(script: str, material: str) -> dict[str, Any]:
+def judge_script(script: str, material: str, lims: tuple[int, int] = SCRIPT_CHARS) -> dict[str, Any]:
     """Strict editor: score the script /10 against the fixed structure and the facts."""
     prompt = f"""You are the strictest reel editor of Dhairyam.tech (Telugu tech news, Tenglish). Score this script 0-10.
 Give 10 ONLY if ALL are true:
-{JUDGE_RULES.format(lo=SCRIPT_CHARS[0], hi=SCRIPT_CHARS[1])} (script is now {len(script)} chars)
+{JUDGE_RULES.format(lo=lims[0], hi=lims[1])} (script is now {len(script)} chars)
+{"THIS IS A GITHUB REPO SCRIPT: judge rule 2 against these repo beats instead of the news beats:" + chr(10) + REPO_STYLE if material.startswith("DM KEYWORD") else ""}
 Every point below 10 MUST come with a concrete fix (the exact new line to use). If you cannot name a concrete
 change, the script is 10/10: never take points off for "verify" or "make sure".
 Return JSON: {{"score": 0-10, "fixes": ["exact changes needed to reach 10/10; empty if 10"]}}
@@ -876,7 +889,8 @@ JUDGE_RULES = """1. Line 1 is the news itself with its one weird / big detail, s
 6. One fact per short line, simple Tenglish a normal Telugu viewer understands, one everyday analogy that fits this story.
 7. Indian angle gives a clear "why it matters to me" for Indians; it uses a real India number ONLY IF the MATERIAL
    has one (never demand or invent a number that is not in the MATERIAL).
-8. Ends with a punchy line or a real debate question, then "Daily tech news kosam Dhairyam.tech ni follow avvandi."
+8. Ends with a punchy line or a real debate question (GitHub repo scripts: the comment-keyword DM line instead),
+   then "Daily tech news kosam Dhairyam.tech ni follow avvandi."
 9. Sounds like a sharp friend telling news, not a template; no YouTuber/creator names, no filler, no greeting,
    length {lo}-{hi} chars."""
 
@@ -910,7 +924,7 @@ def research_and_write(s: dict[str, Any], n: int = 0) -> None:
     if s.get("kind") == "repo":
         s["sources"], s["common"], s["check"] = [], {}, {}
         s["script"] = write_script(s["material"], n, kind="repo")
-        s["rule"] = f"Claude GitHub repo, rating {s['score']}/10 ({s['why']})"
+        s["rule"] = f"Claude GitHub repo, pick score {s['score']} ({s['why']})"
         return
     data, s["sources"] = safe(research_story, s, default=({}, [])) or ({}, [])
     s["common"] = s["check"] = data or {}
@@ -999,7 +1013,9 @@ def script_block(n: int, s: dict[str, Any]) -> str:
             f"Keywords: {', '.join(sc.get('keywords', []))}\n"
             f"Why this story: {s.get('why', '')} | {s.get('rule', '')}\n"
             f"{notes}"
-            f"References (to check, not to read out):\n{ref_lines}\n\n")
+            + (f"Auto-DM (comment keyword \"{s['dm_keyword']}\"): {sc.get('dm') or s.get('repo_url', '')}\n"
+               f"Caption: Comment \"{s['dm_keyword']}\" for the link.\n" if s.get("kind") == "repo" else "")
+            + f"References (to check, not to read out):\n{ref_lines}\n\n")
 
 
 def write_doc(creds, block: str) -> None:
