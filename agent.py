@@ -15,8 +15,8 @@ shot on 03-05 Dec 2026: NSA post-quantum warning, Jensen Huang vs the US Senate,
   4. Picks the TOP 3 different stories (hook power + number of sites + creators).
   5. For each: reads the articles, keeps the points common to 2+ sites, then Gemini + Google Search
      confirms them on big outlets (NYT, Reuters, FT, Bloomberg, official sites) and finds one real India number.
-  6. Writes 3 scripts (~1,000-1,500 chars, ~60-90 s): negative hook -> re-hook -> info -> re-hook -> info ->
-     re-hook -> answer -> Indian angle -> end. The writer self-checks against the editor's 10/10 rules; the editor scores it, one rewrite if below 10.
+  6. Writes 3 scripts (~1,000-1,500 chars, ~60-90 s), Varun Mayya news-explainer beats, a DIFFERENT hook angle each (rotates daily), no spoken
+     source lines, no "chivarlo cheptha" teasers. The writer self-checks against the editor's 10/10 rules; the editor scores it, one rewrite if below 10.
   Speed: feeds load in parallel, the 3 stories are researched + written at the same time, one Gemini call
   per story for research, fastest Gemini model tried first, 60 s per call.
 
@@ -411,6 +411,9 @@ SCORE HIGH (8-10):
   - anything that touches Indians directly: UPI, Aadhaar, Jio/Airtel, Indian data, iPhone made in India, jobs
 SCORE MEDIUM (5-7): big launches people will talk about (new GPT/Gemini/Claude model, iPhone/Tesla/SpaceX
   milestone), big layoffs, space/robotics firsts.
+INNOVATION (tag kind "innovation"; hook 6-9 when it is a real first): a breakthrough that helps people -
+  medical / health tech, clean energy & water, farming, disability tech, space & robotics firsts, Indian
+  inventors and startups solving a real problem (India first). Not plain product launches.
 SCORE LOW (0-4): product reviews, phone/laptop specs, deals and sales, how-tos, small funding rounds,
   earnings detail, app feature tweaks, opinion columns, podcasts, gaming patches."""
 
@@ -427,7 +430,9 @@ Below are the last hours' articles from {len(NEWS_FEEDS)} tech, AI and cyber-sec
 {json.dumps(creators[:120], ensure_ascii=False)}
 Do NOT pick these topics (already made into scripts recently): {json.dumps(avoid[:40], ensure_ascii=False)}
 Return JSON: {{"stories": [{{"story": "short headline", "article_ids": ["..."], "hook": 0-10,
-"creators": N, "why": "1 sentence: why it stops the scroll"}}]}}, best 12 stories, best first.
+"creators": N, "kind": "scary" | "innovation" | "other", "why": "1 sentence: why it stops the scroll"}}]}},
+best 15 stories, best first. "scary" = hacks, breaches, spyware, AI danger, govt crackdowns, warnings, scandals.
+Include at least 3 "innovation" stories if any exist.
 ARTICLES: {json.dumps(payload, ensure_ascii=False)}"""
     data = call_gemini(prompt, models=GOOD_MODELS)
     byid = {i["id"]: i for i in items}
@@ -440,11 +445,12 @@ ARTICLES: {json.dumps(payload, ensure_ascii=False)}"""
         s["sites"] = len({a["site"] for a in arts})
         s["hook"] = float(s.get("hook") or 0)
         s["creators"] = int(s.get("creators") or 0)
+        s["kind"] = str(s.get("kind") or "other").lower()
         s["score"] = round(s["hook"] * 1.5 + min(s["sites"], 15) * 0.6 + min(s["creators"], 5) * 1.0, 1)
         out.append(s)
     out.sort(key=lambda s: s["score"], reverse=True)
     for s in out:
-        log(f"[STORY] {s['score']:>5} | hook {s['hook']:.0f} | {s['sites']} sites | {s['creators']} creators | {s['story']}")
+        log(f"[STORY] {s['score']:>5} | {s['kind'][:5]:5} | hook {s['hook']:.0f} | {s['sites']} sites | {s['creators']} creators | {s['story']}")
     return out
 
 
@@ -465,8 +471,116 @@ def pick_stories(avoid: list[str]) -> list[dict[str, Any]]:
     for s in stories:
         s.setdefault("hours", 48)
     strong = [s for s in stories if s["hook"] >= MIN_HOOK and s["sites"] >= NEWS_MIN_SITES]
-    rest = [s for s in stories if s not in strong]                  # fill up with the best available
-    return (strong + rest)[:SCRIPTS_PER_DAY]
+    order = strong + [s for s in stories if s not in strong]        # strong first, then the best available
+    # SLOTS (user, 11-Dec-2026): 1 = scariest big tech news, 2 = best innovation story, 3 = Claude GitHub repo
+    scary = next((s for s in order if s["kind"] == "scary"), order[0] if order else None)
+    innov = next((s for s in stories if s["kind"] == "innovation" and s is not scary and s["sites"] >= 2),
+                 next((s for s in stories if s["kind"] == "innovation" and s is not scary), None))
+    picked = [x for x in (scary, innov) if x]
+    picked += [s for s in order if s not in picked][:max(0, SCRIPTS_PER_DAY - 1 - len(picked))]
+    for s, slot in zip(picked, ("SCARY TECH NEWS", "INNOVATION")):
+        s["slot"] = slot
+    return picked[:SCRIPTS_PER_DAY - 1]
+
+
+# =============================================================================
+# STEP 2b: SCRIPT 3 = A CLAUDE GITHUB REPO THAT IS GAINING STARS FAST AND IS HELPFUL
+# =============================================================================
+GH_HEADERS = {"Accept": "application/vnd.github+json", "User-Agent": "dhairyam-tech-agent"}
+if os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN"):
+    GH_HEADERS["Authorization"] = f"Bearer {os.getenv('GITHUB_TOKEN') or os.getenv('GH_TOKEN')}"
+CLAUDE_WORDS = re.compile(r"(?i)\b(claude|anthropic|claude[- ]code|mcp|agent skills?|claude skills?)\b")
+
+
+def trending_repos() -> dict[str, int]:
+    """github.com/trending (daily + weekly): repo -> stars gained in that period."""
+    out: dict[str, int] = {}
+    for since in ("daily", "weekly"):
+        try:
+            html = requests.get(f"https://github.com/trending?since={since}", headers={"User-Agent": UA}, timeout=20).text
+            for art in html.split('<article class="Box-row')[1:]:
+                m = re.search(r'href="/([\w.-]+/[\w.-]+)"', art)
+                g = re.search(r"([\d,]+)\s+stars\s+(today|this week)", art)
+                d = re.search(r'<p class="col-9[^>]*>(.*?)</p>', art, re.S)
+                if m and g and (CLAUDE_WORDS.search(d.group(1) if d else "") or CLAUDE_WORDS.search(m.group(1))):
+                    per_day = int(g.group(1).replace(",", "")) / (1 if since == "daily" else 7)
+                    out[m.group(1)] = max(out.get(m.group(1), 0), int(per_day))
+        except Exception as exc:
+            log(f"[GITHUB WARN] trending {since}: {exc}")
+    return out
+
+
+def find_claude_repo(avoid: list[str]) -> dict[str, Any] | None:
+    since = (NOW_UTC - timedelta(days=45)).strftime("%Y-%m-%d")
+    pushed = (NOW_UTC - timedelta(days=7)).strftime("%Y-%m-%d")
+    cands: dict[str, dict[str, Any]] = {}
+    for q in (f"claude created:>{since} stars:>150", f"claude-code created:>{since} stars:>100",
+              f"topic:claude-code pushed:>{pushed} stars:>300", f"anthropic created:>{since} stars:>150"):
+        try:
+            r = requests.get("https://api.github.com/search/repositories", headers=GH_HEADERS, timeout=20,
+                             params={"q": q, "sort": "stars", "order": "desc", "per_page": 30}).json()
+            for it in r.get("items", []):
+                cands[it["full_name"]] = it
+        except Exception as exc:
+            log(f"[GITHUB WARN] search {q}: {exc}")
+    trend = trending_repos()
+    for name in trend:
+        if name not in cands:
+            try:
+                cands[name] = requests.get(f"https://api.github.com/repos/{name}", headers=GH_HEADERS, timeout=20).json()
+            except Exception:
+                pass
+    used = " ".join(avoid).lower()
+    rows = []
+    for name, it in cands.items():
+        if not it.get("full_name") or it.get("archived") or it.get("fork"):
+            continue
+        if name.lower() in used or name.split("/")[-1].lower() in used:
+            continue
+        age = max(1.0, (NOW_UTC - parse_dt(it["created_at"])).total_seconds() / 86400)
+        per_day = trend.get(name) or it["stargazers_count"] / age
+        rows.append({"name": name, "url": it["html_url"], "desc": (it.get("description") or "")[:200],
+                     "stars": it["stargazers_count"], "per_day": int(per_day), "age_days": int(age),
+                     "lang": it.get("language") or "", "trending": name in trend})
+    rows.sort(key=lambda r: r["per_day"], reverse=True)
+    rows = rows[:20]
+    if not rows:
+        log("[GITHUB] no Claude repo found")
+        return None
+    prompt = f"""You pick ONE GitHub repo for a Telugu tech reel (Dhairyam.tech, India). Today {NOW_IST:%d %B %Y}.
+Rate "claude" 0-10: how much the repo is BUILT FOR Claude / Claude Code (a Claude skill, MCP server, Claude Code
+plugin/agent, app on the Claude API = 8-10; a general tool that only mentions Claude once = 0-3).
+Rate each repo 0-10 for "helpful": a normal Indian student / creator / developer / small business can use it
+TODAY to save real time or money with Claude (or Claude Code). Low for: awesome-lists, crypto/trading,
+toy demos, wrappers with no clear use, anything unsafe / scammy. Also rate "wow" 0-10 (would people share it?).
+Return JSON: {{"repos": [{{"name": "...", "claude": 0-10, "helpful": 0-10, "wow": 0-10, "why": "1 sentence"}}]}}
+REPOS (stars gained per day, total stars, description): {json.dumps(rows, ensure_ascii=False)}"""
+    rated = {r.get("name"): r for r in (safe(call_gemini, prompt, default={}) or {}).get("repos", [])}
+    for r in rows:
+        g = rated.get(r["name"], {})
+        r["helpful"], r["wow"], r["why"] = float(g.get("helpful") or 0), float(g.get("wow") or 0), g.get("why", "")
+        r["claude"] = float(g.get("claude") or 0)
+        r["rating"] = round(r["helpful"] * 0.6 + r["wow"] * 0.4 + min(r["per_day"], 1000) / 250, 1)
+    rows.sort(key=lambda r: (r["claude"] >= 7 and r["helpful"] >= 6, r["rating"]), reverse=True)
+    for r in rows[:8]:
+        log(f"[REPO] {r['rating']:>4} | claude {r['claude']:.0f} helpful {r['helpful']:.0f} wow {r['wow']:.0f} | +{r['per_day']}/day "
+            f"{r['stars']} stars | {r['name']}")
+    best = rows[0]
+    readme = ""
+    try:
+        rr = requests.get(f"https://api.github.com/repos/{best['name']}/readme", timeout=20,
+                          headers=dict(GH_HEADERS, Accept="application/vnd.github.raw"))
+        readme = rr.text[:9000] if rr.ok else ""
+    except Exception:
+        pass
+    material = (f"GITHUB REPO: {best['name']}  ({best['url']})\nDESCRIPTION: {best['desc']}\n"
+                f"STARS: {best['stars']} total, about {best['per_day']} new stars per day, repo is {best['age_days']} days old"
+                f"{', on GitHub Trending' if best['trending'] else ''}. Language: {best['lang']}\n"
+                f"WHY PICKED: helpful {best['helpful']:.0f}/10, wow {best['wow']:.0f}/10. {best['why']}\n\nREADME:\n{readme}")
+    return {"story": best["name"], "slot": "CLAUDE GITHUB REPO", "kind": "repo", "material": material,
+            "articles": [{"site": "GitHub", "url": best["url"], "title": best["name"]}], "sites": 0,
+            "hook": best["wow"], "creators": 0, "score": best["rating"], "hours": 0,
+            "why": f"{best['why']} (+{best['per_day']} stars/day, {best['stars']} stars)"}
 
 
 # =============================================================================
@@ -553,57 +667,87 @@ ARTICLES: {json.dumps(texts, ensure_ascii=False)}"""
 # =============================================================================
 # STEP 4: SCRIPT WRITING (Tenglish, Dhairyam.tech, China-AI-hack format)
 # =============================================================================
-TECH_STYLE = """DHAIRYAM.TECH NEWS-REEL STYLE, in Tenglish (Telugu written in English letters, tech words in English),
-so a normal Telugu viewer understands every line.
-- Calm, confident, fast newsroom tone. Let the facts be the shock. No filler, no greeting.
+TECH_STYLE = """DHAIRYAM.TECH NEWS-REEL STYLE = Varun Mayya's news-explainer pattern (studied 11-Dec-2026 from his
+top reels: Riemann/Claude 1M, Jensen rehired 663K, NSA quantum encryption 512K, GTA 6 on Mac 423K), in Tenglish
+(Telugu in English letters, tech words in English) so a normal Telugu viewer understands every line.
+Sounds like a smart friend explaining the news to you in first person, not a newsreader, not a template.
 
-FIXED STRUCTURE, EVERY SCRIPT, IN THIS ORDER (the user's rule, 06-Dec-2026):
-  1. NEGATIVE HOOK (line 1, 4-10 words): fear / loss / danger / "you are not safe" framing, as a question or
-     claim about a loss or danger to the viewer or the world, NOT a neutral curiosity question
-     GOOD: "Mee UPI, bank passwords inka safe kaadu!", "China AI tho CIA, FBI ni hack chesindi!",
-           "Mee IT job ki AI agents expiry date pettesayi!", "Nvidia chips tho China war ki ready avtondi!"
-     BAD (neutral): "Nvidia chips China ki vellaya?", "Satya Nadella kotta AI plan".
-  2. RE-HOOK / OPEN LOOP (line 2): promise a bigger danger or answer at the end
-     ("Kani asalu danger aa hack kaadu, chivarlo cheptha.").
-  3. INFO 1 (3-5 lines): source line + what happened, exact names/numbers.
-  4. RE-HOOK 2 (1 line): a turn that raises the stakes ("Ikkada asalu shock enti ante...").
-  5. INFO 2 (3-5 lines): how it works + one everyday analogy + denial/reply.
-  6. RE-HOOK 3 (1 line): "Ippudu asalu danger:" / "Ippudu chivari twist:".
-  7. ANSWER TO THE HOOK (2-3 lines): pay off line 1 and line 2 clearly, with its source; one sum-up line.
-  8. INDIAN ANGLE (2-3 lines): what it means for Indians (UPI, banking, Aadhaar, jobs, prices); add a REAL India
-     number with its source ONLY if the MATERIAL has one.
-  9. END: one debate question + "Comment lo cheppandi." + "Daily tech news kosam Dhairyam.tech ni follow avvandi."
+BEATS (Varun's order; the SHAPE below only changes the hook angle):
+  1. HOOK (line 1): the news ITSELF, said plainly, with the one weird / big detail. Specific > scary.
+     ("Oka developer GTA 6 ni Mac lo 30 FPS lo aadutunnanu antunnadu.", "Nvidia Jensen Huang ni malli CEO ga
+     teeskundi, kani announcement lo oka line nannu vadalatledu.") Fear only if the facts are scary.
+  2. BRIDGE (1 short line, vary it): "Em jarigindo chuddam." / "Idi ela jarigindante." / "Story ila start ayyindi."
+  3. TIMELINE: what happened in order, exact dates, numbers, names ("November 12 na step down... 6 rojula mundu...
+     ivala..."). One fact per short line.
+  4. EXPLAIN FROM ZERO: teach the one concept a normal viewer doesn't know, in 2-3 simple lines + one everyday analogy.
+  5. MY TAKE: point at ONE detail and say why it matters, first person ("Kani vallu ela explain chesaro chudandi.",
+     "Okka second alochinchandi."). This is what makes it ours, not a news reading.
+  6. HONESTY: if it's a claim or unverified, say so plainly ("Prastutaniki idi claim matrame."); if scary, calm it
+     ("Panic avvakandi, mee bank, WhatsApp ki ippudu risk takkuva.").
+  7. BIG PICTURE + INDIA: the real story behind it and what it means for Indians (UPI, banking, jobs, apps, prices);
+     a real India number ONLY if the MATERIAL has one.
+  8. END: what the viewer should do, OR "Naa question enti ante..." + a real question. Then
+     "Daily tech news kosam Dhairyam.tech ni follow avvandi."
 
-- Source line: "<New York Times / Reuters / official site> report prakaram," (its screenshot goes on screen).
-- ONE fact per short line (1-2 seconds each), so every line can carry a new visual. Exact numbers, names, dates.
-- Give the thing a name and explain how it works in 2-3 lines, then ONE everyday analogy in a short line
-  ("Okka donga kaadu, alasata lekunda thalupulu try chese robot army.").
-- Include the denial / reply if there is one ("China matram deny chestondi.").
-- The twist: "Ippudu asalu danger:" + the bigger, scarier angle with its source.
-- One sum-up line ("Ante AI attack weapon ayyindi, AI companies ye target ayyayi.").
-- Never invent a number, name or source that is not in the MATERIAL.
-- If something is only a claim, say so once ("Kani jagrtha ga vinandi. Ivi claims matrame.").
-- End: one debate question + "Comment lo cheppandi." + "Daily tech news kosam Dhairyam.tech ni follow avvandi."
-- NEVER name a YouTuber / creator / channel / Instagram page. Never copy an article's sentences."""
+HARD RULES (user, 11-Dec-2026: "every script same formula... trash"):
+- NO SOURCE LINES: never "<outlet> report prakaram", "according to", "as per", "ee article lo", "news article".
+  People/companies appear as ACTORS in the story ("Board cheppindi...", "Cloudflare CEO reply ichadu...",
+  "GitHub readme lo inka 4-7 FPS ani undi"). The screenshot goes on screen; the voice never cites the outlet.
+- NO META TEASERS: never "chivarlo cheptha", "chivari varaku chudandi", "Ippudu asalu danger:", "Ikkada asalu
+  shock enti ante", "chivari twist", "asalaina twist ikkade undi", "asalu story chudandi". Curiosity comes from the next fact, not from a promise.
+- Never invent a number, name or source that is not in the MATERIAL. Never copy an article's sentences.
+  Keep currencies as given: "$1" is "1 dollar", never "okka rupayi".
+- NEVER name a YouTuber / creator / channel / Instagram page. No filler, no greeting.
+- Openers, bridges and turns must not repeat across today's scripts or copy the example's phrases."""
 
-TECH_EXAMPLE = """China AI tho CIA, FBI ni hack chesindi?
-Kani asalu danger aa hack kaadu, chivarlo cheptha.
-New York Times report prakaram,
-China-linked hackers chala US government agencies lo ki chorabaddaru.
-Target list lo CIA, FBI sensitive networks kuda unnayi.
-Weapon peru Artex. Oka AI-powered hacking tool.
-Idi attack process ni automate chestundi.
-Okati tarvata okati, chala organisations ni rapid ga hit chestundi.
-Okka donga kaadu, alasata lekunda thalupulu try chese robot army.
-China matram deny chestondi.
-Ippudu asalu danger: AI ni tayaru chese companies ne safe ga levu.
-Ade roju Financial Times report,
-Anthropic, OpenAI models kuda state hackers attacks ki vulnerable ani.
-Anthropic matram, aa review chesina RAND ki maa systems access ledu antondi.
-Ante AI attack weapon ayyindi, AI companies ye target ayyayi.
-Mana India lo 2025 lone CERT-In 29 lakh paiga cyber incidents handle chesindi.
-Ivi AI speed lo vasthe, mana UPI, banking, Aadhaar ki defence kuda AI speed lo undali.
-AI hacking ni aapagalama? Comment lo cheppandi.
+# The hook angle changes per script and rotates by day, so the 3 scripts never feel templated.
+STORY_SHAPES = [
+    ("WEIRD DETAIL", "Hook on the strangest single detail of the news (a number, a line in a statement, a claim)."),
+    ("YOU", "Hook on what it changes for the viewer's phone / money / job, then tell the news."),
+    ("STORY", "Hook mid-action on a person doing something; tell the timeline like a short story, reveal near the end."),
+    ("MYTH VS REALITY", "Hook on what everyone believes, flip it with the fact in line 2."),
+    ("FIGHT", "Hook on the clash (govt vs Big Tech, US vs China, company vs company) and who hit whom."),
+]
+
+
+REPO_STYLE = """THIS SCRIPT IS ABOUT A GITHUB REPO (free tool) THAT WORKS WITH CLAUDE, not a news story. Beats:
+  1. HOOK: what it does for the viewer + one proof number ("Claude ki ee okka free tool add cheste, mee mobile app
+     ni 20 mandi AI testers test chestaru. GitHub lo 4,000 stars.").
+  2. BRIDGE (1 line).
+  3. PROBLEM: the pain it removes, in the viewer's life (students, creators, developers, small business).
+  4. HOW IT WORKS FROM ZERO: 2-3 simple lines + one everyday analogy.
+  5. HOW TO USE: 2-4 short steps ("GitHub lo repo open cheyyandi... Claude Code lo install... ").
+     Name the repo clearly ONCE so viewers can search it (the repo link goes in the caption / pinned comment).
+  6. MY TAKE: one first-person line on who should use it.
+  7. HONESTY: it is new / open-source; check what access it gets before giving it your files or accounts.
+  8. END: "Ee tool try chestara? Comment lo cheppandi." style line (vary it), then the follow line.
+Use only facts from the MATERIAL (README). Never invent features or numbers."""
+
+
+def shape_for(n: int) -> tuple[str, str]:
+    return STORY_SHAPES[(n + NOW_IST.timetuple().tm_yday) % len(STORY_SHAPES)]
+
+
+BANNED_PHRASES = re.compile(r"(?i)(prakaram|according to|as per\b|ee article|news article|ee report lo|report lo "
+                            r"cheppindi|chivarlo\s+chep|chivari\s+varaku|chivari twist|asalu danger|asalu shock|"
+                            r"ikkada asalu|ippudu asalu|asalaina twist|asalu twist|twist enti ante|twist ikkade|asalu story|ekkadi daka|asalu idi enti)")
+
+TECH_EXAMPLE = """Nvidia Jensen Huang ni malli CEO ga teeskundi. Kani announcement lo oka line nannu vadalatledu.
+Em jarigindo chuddam.
+November 12 na Jensen CEO post nundi step down ayyaru.
+Oka foreign intelligence operation aayanni target chesindani reports vachayi.
+CFO interim CEO ayyaru. 6 rojula mundu board chair, aayanni venakki teesukomu annaru.
+Ivala ade board unanimous ga aayanni malli CEO ga vote chesindi.
+Market open avvakamunde stock 25% paiki egirindi.
+Kani vallu ela explain chesaro chudandi.
+Ee decision lo US government senior levels nundi input teeskunnam antondi board.
+Okka second alochinchandi.
+Oka company ni evaru nadipistaro decide cheyyadaniki Washington permission kavali.
+Ante ee chips ippudu oka desam power tho samanam.
+Inka Jensen poorthiga clear avvaledu. Investigation inka nadustondi.
+National security kosam kotta board committee, kotta chief compliance officer vastunnaru.
+Mana India AI data centers anni ee Nvidia chips meede nadustunnayi.
+Naa question enti ante, chip company CEO ni government decide cheste, adi inka private company na?
 Daily tech news kosam Dhairyam.tech ni follow avvandi."""
 
 CREATOR_NAMES = re.compile(r"(?i)(ee video lo|ee reel lo|youtuber|youtube channel|instagram page|"
@@ -629,8 +773,10 @@ def script_problems(script: str, lo: int, hi: int) -> list[str]:
         probs.append("not enough exact numbers/facts")
     if script.count("\n") < 12:
         probs.append("not enough line breaks (one fact per line)")
-    if "prakaram" not in script.lower():
-        probs.append("no '<source> report prakaram,' line")
+    bad = sorted({m.group(0).lower() for m in BANNED_PHRASES.finditer(script)})
+    if bad:
+        probs.append(f"banned phrases {bad}: no source lines ('report prakaram', 'according to') and no meta "
+                     "teasers ('chivarlo cheptha', 'asalu danger'); state facts directly, re-hook with a new fact")
     if "dhairyam.tech" not in script.lower():
         probs.append("missing the follow line")
     if CREATOR_NAMES.search(script):
@@ -638,16 +784,21 @@ def script_problems(script: str, lo: int, hi: int) -> list[str]:
     return probs
 
 
-def write_script(material: str) -> dict[str, Any]:
+def write_script(material: str, n: int = 0, kind: str = "news") -> dict[str, Any]:
     lo, hi = SCRIPT_CHARS
+    shape_name, shape_how = shape_for(n)
+    if kind == "repo":
+        shape_name, shape_how = "CLAUDE GITHUB REPO", REPO_STYLE
     base = f"""You write news-reel scripts for Dhairyam.tech (Telugu audience, India first).
 {TECH_STYLE}
 - Length: {lo}-{hi} characters.
 
+HOOK ANGLE FOR THIS SCRIPT: {shape_name}: {shape_how}
+
 BEFORE YOU REPLY, check your script against the strict editor's 10/10 rules and fix anything that fails:
 {JUDGE_RULES.format(lo=lo, hi=hi)}
 
-EXAMPLE OF A PERFECT SCRIPT (the user shot this one; copy its structure and rhythm, NOT its topic):
+EXAMPLE of the beats in Tenglish (copy the beats and the first-person voice, NOT its sentences or phrases):
 <<<
 {TECH_EXAMPLE}
 >>>
@@ -664,7 +815,7 @@ Reply in EXACTLY this format, nothing else:
 <the 6-10 keywords the script is built on, comma separated>"""
     out: dict[str, Any] = {}
     prompt = base
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             out = parse_script_reply(call_gemini(prompt, want_json=False, models=GOOD_MODELS))
         except Exception as exc:
@@ -675,6 +826,9 @@ Reply in EXACTLY this format, nothing else:
             break
         log(f"[SCRIPT] retry {attempt + 1}: {probs}")
         prompt = base + "\n\nYOUR LAST DRAFT HAD PROBLEMS: " + "; ".join(probs) + ". Fix them and reply again in the same format."
+    if out.get("script"):   # last resort: drop short teaser / source lines the writer still slipped in
+        out["script"] = "\n".join(l for l in out["script"].splitlines()
+                                   if not (BANNED_PHRASES.search(l) and len(l) < 70))
     if not out.get("script"):
         return {"title": "[Gemini failed to write this script today]", "script": "", "keywords": [], "score": 0}
 
@@ -690,7 +844,7 @@ Reply in EXACTLY this format, nothing else:
         try:
             new = parse_script_reply(call_gemini(
                 base + "\n\nYOUR DRAFT:\n" + cur["script"] + f"\n\nA strict editor scored it {best['score']}/10. "
-                "Fix EVERY point below so it scores 10/10, keep the fixed structure and the facts, reply in the "
+                "Fix EVERY point below so it scores 10/10, keep the SHAPE and the facts, reply in the "
                 "same format:\n- " + "\n- ".join(fixes), want_json=False, models=GOOD_MODELS))
         except Exception as exc:
             log(f"[SCRIPT WARN] rewrite: {exc}")
@@ -721,16 +875,20 @@ SCRIPT:
     return call_gemini(prompt, models=GOOD_MODELS)
 
 
-JUDGE_RULES = """1. Line 1 is a NEGATIVE hook (fear / loss / danger), 4-10 words, makes a Telugu viewer stop scrolling.
-2. Line 2 is an open loop that promises something bigger at the end.
-3. Order is: negative hook -> re-hook -> info -> re-hook -> info -> re-hook -> ANSWER to the hook -> Indian angle -> end.
-4. The answer clearly pays off the hook and open loop (no cheating, no clickbait without payoff).
-5. Every fact, name and number is in the MATERIAL (no invented facts); a source line names the outlet.
-6. One fact per short line, simple Tenglish a normal Telugu viewer understands, one everyday analogy.
-7. Indian angle gives a clear "why it matters to me" for Indians; it uses a real India number with its source
-   ONLY IF the MATERIAL has one (never demand or invent a number that is not in the MATERIAL).
-8. Ends with a debate question + "Comment lo cheppandi." + "Daily tech news kosam Dhairyam.tech ni follow avvandi."
-9. No YouTuber/creator names, no filler, no greeting, length {lo}-{hi} chars."""
+JUDGE_RULES = """1. Line 1 is the news itself with its one weird / big detail, specific, makes a Telugu viewer stop scrolling.
+2. Follows the beats: hook -> bridge -> timeline -> explain from zero -> MY TAKE (one detail, first person) ->
+   honesty (claim / calm) -> big picture + India -> end; something new every 3-4 lines, no line restates the last.
+3. NO source lines ("<outlet> report prakaram", "according to", "as per", "ee article lo") and NO meta teasers
+   ("chivarlo cheptha", "chivari varaku chudandi", "Ippudu asalu danger", "Ikkada asalu shock", "asalu twist enti ante").
+   Never suggest these as a fix. Any of these = max 5/10.
+4. The hook is clearly paid off before the end (no clickbait without payoff).
+5. Every fact, name and number is in the MATERIAL (no invented facts).
+6. One fact per short line, simple Tenglish a normal Telugu viewer understands, one everyday analogy that fits this story.
+7. Indian angle gives a clear "why it matters to me" for Indians; it uses a real India number ONLY IF the MATERIAL
+   has one (never demand or invent a number that is not in the MATERIAL).
+8. Ends with a punchy line or a real debate question, then "Daily tech news kosam Dhairyam.tech ni follow avvandi."
+9. Sounds like a sharp friend telling news, not a template; no YouTuber/creator names, no filler, no greeting,
+   length {lo}-{hi} chars."""
 
 
 def story_material(s: dict[str, Any]) -> str:
@@ -758,10 +916,15 @@ def story_material(s: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def research_and_write(s: dict[str, Any]) -> None:
+def research_and_write(s: dict[str, Any], n: int = 0) -> None:
+    if s.get("kind") == "repo":
+        s["sources"], s["common"], s["check"] = [], {}, {}
+        s["script"] = write_script(s["material"], n, kind="repo")
+        s["rule"] = f"Claude GitHub repo, rating {s['score']}/10 ({s['why']})"
+        return
     data, s["sources"] = safe(research_story, s, default=({}, [])) or ({}, [])
     s["common"] = s["check"] = data or {}
-    s["script"] = write_script(story_material(s))
+    s["script"] = write_script(story_material(s), n)
     size = "HUGE" if s["sites"] >= NEWS_HUGE_SITES else ("booming" if s["sites"] >= NEWS_MIN_SITES else "best available")
     s["rule"] = (f"hook {s['hook']:.0f}/10, {s['sites']} sites in last {s['hours']} h ({size}), "
                  f"{s['creators']} top tech YouTuber video(s) on it, outlets: "
@@ -837,11 +1000,11 @@ def update_sheet(creds, rows: list[list[Any]]) -> None:
 def script_block(n: int, s: dict[str, Any]) -> str:
     sc = s.get("script") or {}
     if not sc.get("script"):
-        return f"SCRIPT {n}: {s['story']}\nGemini could not write this script today ({s.get('rule', '')}).\n\n"
+        return f"SCRIPT {n} [{s.get('slot', '')}]: {s['story']}\nGemini could not write this script today ({s.get('rule', '')}).\n\n"
     refs = [f"{a['site']}: {a['url']}" for a in s["articles"][:8]] + s.get("sources", [])
     ref_lines = "\n".join(f"  - {u}" for u in refs[:12])
     notes = f"Editor notes (below 10/10): {sc['notes']}\n" if sc.get("score", 0) < 10 and sc.get("notes") else ""
-    return (f"SCRIPT {n}: {sc.get('title', '')}  ({len(sc['script'])} chars)  SCORE {sc.get('score', 0):g}/10\n\n"
+    return (f"SCRIPT {n} [{s.get('slot', 'NEWS')}]: {sc.get('title', '')}  ({len(sc['script'])} chars)  SCORE {sc.get('score', 0):g}/10\n\n"
             f"{sc['script'].strip()}\n\n"
             f"Keywords: {', '.join(sc.get('keywords', []))}\n"
             f"Why this story: {s.get('why', '')} | {s.get('rule', '')}\n"
@@ -888,17 +1051,20 @@ def main() -> None:
     log(f"[HISTORY] {len(used)} recent topics to avoid")
 
     stories = safe(pick_stories, used, default=[]) or []
+    repo = safe(find_claude_repo, used)
+    if repo:
+        stories.append(repo)
     # the 3 stories are researched and written AT THE SAME TIME (was one after another: ~3x slower)
     for n, s in enumerate(stories, 1):
         log(f"[SCRIPT {n}] {s['story']}")
     with ThreadPoolExecutor(max_workers=max(1, len(stories))) as pool:
-        list(pool.map(lambda st: safe(research_and_write, st), stories))
+        list(pool.map(lambda a: safe(research_and_write, a[1], a[0]), enumerate(stories)))
     for s in stories:
         s.setdefault("script", {})
         s.setdefault("rule", f"hook {s['hook']:.0f}/10, {s['sites']} sites")
 
     block = (f"DATE: {NOW_IST.strftime('%d %b %Y — %I:%M %p IST')}\n"
-             f"TECH NEWS ONLY — top {len(stories)} stories by hook power + number of sites\n"
+             f"Script 1 = scary tech news, Script 2 = innovation, Script 3 = trending Claude GitHub repo\n"
              f"==================================================\n\n")
     block += "==================================================\n\n".join(script_block(n, s) for n, s in enumerate(stories, 1))
     if not stories:

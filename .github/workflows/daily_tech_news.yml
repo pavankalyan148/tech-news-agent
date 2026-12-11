@@ -87,6 +87,7 @@ jobs:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}   # GitHub search for the Claude repo script
           # Optional tuning (Settings -> Secrets and variables -> Actions -> Variables)
           SCRIPTS_PER_DAY: ${{ vars.SCRIPTS_PER_DAY }}
           MIN_HOOK: ${{ vars.MIN_HOOK }}
